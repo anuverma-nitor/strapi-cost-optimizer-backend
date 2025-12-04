@@ -7,11 +7,12 @@ export class AzureEasyAuthGuard implements CanActivate {
   constructor(
     private azureEasyAuthStrategy: AzureEasyAuthStrategy,
     private sessionService: SessionService,
-  ) {}
+  ) { }
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
     const request = context.switchToHttp().getRequest();
     const hasAzureHeader = !!request.headers['x-ms-client-principal'];
+    console.log('hasAzureHeader', hasAzureHeader);
 
     // Only activate if Azure Easy Auth header is present
     if (!hasAzureHeader) {
@@ -31,7 +32,7 @@ export class AzureEasyAuthGuard implements CanActivate {
           authKey: user.authKey,
           authType: 'azure-easy-auth',
         });
-        
+
         request.user = user;
         request.sessionId = sessionId;
         return true;

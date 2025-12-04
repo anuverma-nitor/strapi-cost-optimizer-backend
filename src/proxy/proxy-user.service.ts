@@ -1,8 +1,9 @@
-import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
+import { Injectable, Logger, OnApplicationBootstrap, Inject, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-// import Redis from 'ioredis'; // Commented out - will use Redis later
+import Redis from 'ioredis';
 import axios, { AxiosInstance } from 'axios';
 import { KeyVaultService } from '../keyvault/keyvault.service';
+import { CacheService } from '../redis/cache.service';
 
 interface ProxyUser {
   email: string; // Admin users use email for login
@@ -16,7 +17,7 @@ interface CachedJWT {
 }
 
 @Injectable()
-export class ProxyUserService implements OnModuleInit {
+export class ProxyUserService implements OnApplicationBootstrap {
   private readonly logger = new Logger(ProxyUserService.name);
   private strapiClient: AxiosInstance;
   private strapiUrl: string;
@@ -32,7 +33,8 @@ export class ProxyUserService implements OnModuleInit {
   constructor(
     private configService: ConfigService,
     private keyVaultService: KeyVaultService,
-    // @Inject('REDIS_CLIENT') private redis: Redis, // Commented out - will use Redis later
+    @Optional() @Inject('REDIS_CLIENT') private redis?: Redis,
+    private cacheService?: CacheService,
   ) {
     this.strapiUrl = this.configService.get<string>('STRAPI_URL') || 'http://localhost:1337';
     this.strapiClient = axios.create({
@@ -43,8 +45,9 @@ export class ProxyUserService implements OnModuleInit {
     });
   }
 
-  async onModuleInit() {
+  async onApplicationBootstrap() {
     // Initialize API tokens from Key Vault or .env
+    // We use onApplicationBootstrap to ensure KeyVaultService is fully initialized
     await this.initializeApiTokens();
   }
 
@@ -99,12 +102,22 @@ export class ProxyUserService implements OnModuleInit {
   }
 
   private async cacheProxyJWT(role: string, jwt: string) {
-    // TODO: Replace with Redis later
-    // const key = `proxy_jwt:${role}`;
-    // // Cache for 6 days (Strapi JWTs typically expire in 7 days)
-    // await this.redis.setex(key, 6 * 24 * 60 * 60, jwt);
-    // In-memory cache for now (6 days expiration)
-    const expiresAt = Date.now() + (6 * 24 * 60 * 60 * 1000);
+    const key = this.cacheService?.generateJwtCacheKey(role) || `proxy_jwt:${role}`;
+    const ttlSeconds = 6 * 24 * 60 * 60; // 6 days (Strapi JWTs typically expire in 7 days)
+
+    // Try Redis first
+    if (this.cacheService?.isEnabled()) {
+      try {
+        await this.cacheService.set(key, { token: jwt, expiresAt: Date.now() + (ttlSeconds * 1000) }, ttlSeconds);
+        this.logger.log(`Cached JWT for role ${role} in Redis (expires in 6 days)`);
+        return;
+      } catch (error) {
+        this.logger.warn(`Failed to cache JWT in Redis: ${error.message}. Falling back to in-memory cache.`);
+      }
+    }
+
+    // Fallback to in-memory cache
+    const expiresAt = Date.now() + (ttlSeconds * 1000);
     this.jwtCache.set(role, {
       token: jwt,
       expiresAt: expiresAt,
@@ -113,30 +126,42 @@ export class ProxyUserService implements OnModuleInit {
   }
 
   async getProxyJWT(role: string): Promise<string> {
-    // TODO: Replace with Redis later
-    // const key = `proxy_jwt:${role}`;
-    // let jwt: string | null = null;
-    // 
-    // // Check Redis for existing JWT
-    // try {
-    //   jwt = await this.redis.get(key);
-    // } catch (error) {
-    //   this.logger.warn(`Redis error when checking JWT for ${role}: ${error.message}. Will authenticate...`);
-    // }
-
-    // Check in-memory cache for existing JWT
+    const key = this.cacheService?.generateJwtCacheKey(role) || `proxy_jwt:${role}`;
     let jwt: string | null = null;
-    const cached = this.jwtCache.get(role);
 
-    if (cached) {
-      // Check if token is still valid (not expired)
-      if (Date.now() < cached.expiresAt) {
-        jwt = cached.token;
-        this.logger.debug(`Using cached JWT for role ${role}`);
-      } else {
-        // Token expired, remove from cache
-        this.jwtCache.delete(role);
-        this.logger.log(`Cached JWT for role ${role} expired, will re-authenticate`);
+    // Try Redis first
+    if (this.cacheService?.isEnabled()) {
+      try {
+        const cached = await this.cacheService.get<CachedJWT>(key);
+        if (cached) {
+          // Check if token is still valid (not expired)
+          if (Date.now() < cached.expiresAt) {
+            jwt = cached.token;
+            this.logger.debug(`Using cached JWT for role ${role} from Redis`);
+          } else {
+            // Token expired, remove from cache
+            await this.cacheService.delete(key);
+            this.logger.log(`Cached JWT for role ${role} expired, will re-authenticate`);
+          }
+        }
+      } catch (error) {
+        this.logger.warn(`Redis error when checking JWT for ${role}: ${error.message}. Checking in-memory cache...`);
+      }
+    }
+
+    // Fallback to in-memory cache
+    if (!jwt) {
+      const cached = this.jwtCache.get(role);
+      if (cached) {
+        // Check if token is still valid (not expired)
+        if (Date.now() < cached.expiresAt) {
+          jwt = cached.token;
+          this.logger.debug(`Using cached JWT for role ${role} from memory`);
+        } else {
+          // Token expired, remove from cache
+          this.jwtCache.delete(role);
+          this.logger.log(`Cached JWT for role ${role} expired, will re-authenticate`);
+        }
       }
     }
 
@@ -171,6 +196,8 @@ export class ProxyUserService implements OnModuleInit {
     // Normalize role name (handle variations like 'super admin', 'Super Admin', etc.)
     let roleKey = role;
 
+    console.log("roleSSSS", role)
+
     // Handle role name variations
     if (role.toLowerCase() === 'super admin') {
       roleKey = 'admin';
@@ -193,17 +220,68 @@ export class ProxyUserService implements OnModuleInit {
     data?: any,
     proxyRole: string = 'Viewer',
   ) {
-    
+    // Check cache for GET requests (to avoid rate limiting)
+    const isGetRequest = method.toUpperCase() === 'GET';
+    const isWriteOperation = !isGetRequest; // POST, PUT, DELETE, PATCH
+    const shouldCache = isGetRequest && this.cacheService?.isEnabled();
+
+    // PROACTIVE: Invalidate cache BEFORE write operations to ensure fresh data
+    if (isWriteOperation && this.cacheService?.isEnabled()) {
+      await this.invalidateCacheForUrl(url, method);
+    }
+
+    if (shouldCache) {
+      const cacheKey = this.cacheService.generateStrapiCacheKey(method, url, proxyRole);
+      try {
+        const cachedResponse = await this.cacheService.get(cacheKey);
+        if (cachedResponse) {
+          this.logger.debug(`Cache HIT for ${method} ${url} (role: ${proxyRole})`);
+          return cachedResponse;
+        }
+        this.logger.debug(`Cache MISS for ${method} ${url} (role: ${proxyRole})`);
+      } catch (error) {
+        this.logger.warn(`Cache check failed for ${url}: ${error.message}`);
+      }
+    }
+
     // For /api/* endpoints, use role-based API token if available
     // For /admin/* endpoints, use admin JWT token
+    // Special case: content-type-builder endpoints require admin access
     let authToken: string;
+    const isContentTypeBuilder = url.includes('/content-type-builder/');
+    const isAdminEndpoint = url.includes('/admin/');
 
-    if (url.includes('/api/')) {
-      // Get role-based API token for /api/* endpoints
-       authToken = this.getApiTokenForRole(proxyRole);
-       this.logger.debug(`Using ${proxyRole} API token for ${url}`);
-    } else {
+    if (isAdminEndpoint) {
       // Use admin JWT token for /admin/* endpoints
+      authToken = await this.getProxyJWT(proxyRole);
+      this.logger.debug(`Using admin JWT token for ${url}`);
+    } else if (isContentTypeBuilder) {
+      // IMPORTANT: content-type-builder endpoints require admin privileges in Strapi 5.x
+      // These endpoints are used to manage content type schemas, which is an admin function.
+      // Viewer/Editor/Author tokens don't have access to plugin endpoints like content-type-builder.
+      // Try admin API token first, fallback to admin JWT if not available
+      const adminApiToken = this.getApiTokenForRole('admin');
+      if (adminApiToken) {
+        authToken = adminApiToken;
+        this.logger.debug(`Using admin API token for content-type-builder endpoint: ${url}`);
+      } else {
+        // Fallback to admin JWT token (from proxy user)
+        authToken = await this.getProxyJWT('Super Admin');
+        this.logger.debug(`Using admin JWT token for content-type-builder endpoint: ${url}`);
+      }
+    } else if (url.includes('/api/')) {
+      // Get role-based API token for regular /api/* endpoints
+      const apiToken = this.getApiTokenForRole(proxyRole);
+      if (apiToken) {
+        authToken = apiToken;
+        this.logger.debug(`Using ${proxyRole} API token for ${url}`);
+      } else {
+        // Fallback to JWT token if API token not configured
+        authToken = await this.getProxyJWT(proxyRole);
+        this.logger.debug(`API token not configured for ${proxyRole}, using JWT token for ${url}`);
+      }
+    } else {
+      // Default: use admin JWT token
       authToken = await this.getProxyJWT(proxyRole);
       this.logger.debug(`Using admin JWT token for ${url}`);
     }
@@ -242,10 +320,195 @@ export class ProxyUserService implements OnModuleInit {
       throw error;
     });
 
-    return response.data;
+    const responseData = response.data;
+
+    // Cache successful GET responses to avoid rate limiting
+    if (shouldCache && responseData) {
+      const cacheKey = this.cacheService.generateStrapiCacheKey(method, url, proxyRole);
+      // Different TTL based on endpoint type
+      let ttlSeconds = 300; // Default 5 minutes
+
+      if (isContentTypeBuilder) {
+        // Content types change infrequently, cache longer
+        ttlSeconds = 3600; // 1 hour
+      } else if (url.includes('/api/')) {
+        // Regular API content, cache for 5 minutes
+        ttlSeconds = 300; // 5 minutes
+      }
+
+      try {
+        await this.cacheService.set(cacheKey, responseData, ttlSeconds);
+        this.logger.debug(`Cached response for ${method} ${url} (TTL: ${ttlSeconds}s)`);
+      } catch (error) {
+        this.logger.warn(`Failed to cache response for ${url}: ${error.message}`);
+      }
+    }
+
+    // REACTIVE: Invalidate cache AFTER write operations (double-check)
+    if (isWriteOperation && this.cacheService?.isEnabled()) {
+      await this.invalidateCacheForUrl(url, method);
+    }
+
+    return responseData;
   }
 
   getStrapiUrl(): string {
     return this.strapiUrl;
+  }
+
+  /**
+   * Clear cache for a specific URL pattern
+   */
+  async clearCache(pattern?: string): Promise<number> {
+    if (!this.cacheService?.isEnabled()) {
+      return 0;
+    }
+
+    if (pattern) {
+      return await this.cacheService.deleteByPattern(pattern);
+    } else {
+      // Clear all Strapi-related cache
+      return await this.cacheService.deleteByPattern('strapi:*');
+    }
+  }
+
+  /**
+   * Clear cache for a specific endpoint (e.g., '/api/categories')
+   * This will invalidate both the endpoint and any specific items under it
+   * @param endpoint - The endpoint URL (e.g., '/api/categories' or 'api/categories')
+   * @returns Number of cache entries deleted
+   */
+  async clearCacheForEndpoint(endpoint: string): Promise<number> {
+    if (!this.cacheService?.isEnabled()) {
+      return 0;
+    }
+
+    try {
+      // Normalize URL
+      const normalizedUrl = endpoint.startsWith('/') ? endpoint : `/${endpoint}`;
+      const urlWithoutQuery = normalizedUrl.split('?')[0];
+
+      // Build patterns similar to invalidation logic
+      const patterns = [
+        `strapi:*:${urlWithoutQuery}*`,
+        `strapi:*:${urlWithoutQuery}/*`,
+      ];
+
+      let totalDeleted = 0;
+      for (const pattern of patterns) {
+        const deleted = await this.cacheService.deleteByPattern(pattern);
+        totalDeleted += deleted;
+      }
+
+      if (totalDeleted > 0) {
+        this.logger.log(`Cleared ${totalDeleted} cache entries for endpoint: ${endpoint}`);
+      }
+
+      return totalDeleted;
+    } catch (error) {
+      this.logger.warn(`Failed to clear cache for endpoint ${endpoint}: ${error.message}`);
+      return 0;
+    }
+  }
+
+  /**
+   * Clear JWT cache for a specific role
+   */
+  async clearJwtCache(role: string): Promise<boolean> {
+    const key = this.cacheService?.generateJwtCacheKey(role) || `proxy_jwt:${role}`;
+
+    // Clear from Redis
+    if (this.cacheService?.isEnabled()) {
+      await this.cacheService.delete(key);
+    }
+
+    // Clear from in-memory cache
+    this.jwtCache.delete(role);
+
+    return true;
+  }
+
+  /**
+   * Invalidate cache for a URL (used for write operations)
+   * This method handles all cache invalidation patterns
+   * @param url - The URL to invalidate cache for
+   * @param method - HTTP method (for logging)
+   * @returns Number of cache entries deleted
+   */
+  private async invalidateCacheForUrl(url: string, method: string): Promise<number> {
+    if (!this.cacheService?.isEnabled()) {
+      return 0;
+    }
+
+    try {
+      // Normalize URL (ensure leading slash, remove query params for pattern matching)
+      const normalizedUrl = url.startsWith('/') ? url : `/${url}`;
+      const urlWithoutQuery = normalizedUrl.split('?')[0]; // Remove query parameters
+
+      // Build invalidation patterns
+      const patterns: string[] = [];
+
+      // Pattern 1: Exact URL match (for specific item operations)
+      // Matches: strapi:get:/api/categories/123:viewer
+      patterns.push(`strapi:*:${urlWithoutQuery}*`);
+
+      // Pattern 2: Base endpoint match (for list operations)
+      // If deleting/updating /api/categories/123, also invalidate /api/categories list
+      // If creating via POST /api/categories, invalidate /api/categories list
+      // Matches: strapi:get:/api/categories:viewer, strapi:get:/api/categories?page=1:viewer
+      const urlParts = urlWithoutQuery.split('/').filter(p => p); // Remove empty parts
+
+      if (urlParts.length > 2) {
+        // Has ID (e.g., /api/categories/123) -> invalidate list endpoint
+        const basePath = '/' + urlParts.slice(0, -1).join('/'); // /api/categories
+        patterns.push(`strapi:*:${basePath}*`);
+      } else if (urlParts.length === 2 && method.toUpperCase() === 'POST') {
+        // POST to list endpoint (e.g., POST /api/categories) -> invalidate list
+        // This handles the case where new data is created
+        patterns.push(`strapi:*:${urlWithoutQuery}*`);
+      }
+
+      // Pattern 3: All variations of the endpoint (with/without trailing slash)
+      // Matches both /api/categories and /api/categories/
+      if (!urlWithoutQuery.endsWith('/')) {
+        patterns.push(`strapi:*:${urlWithoutQuery}/*`);
+      }
+
+      // Pattern 4: For /api/* endpoints, also invalidate all query parameter variations
+      // This ensures cache is cleared for paginated results, filtered results, etc.
+      if (urlWithoutQuery.includes('/api/')) {
+        // Get base path without any ID
+        const baseApiPath = urlParts.length > 2
+          ? '/' + urlParts.slice(0, 2).join('/')  // /api/categories (from /api/categories/123)
+          : urlWithoutQuery;                        // /api/categories (already base)
+
+        // Invalidate all variations with query params
+        patterns.push(`strapi:*:${baseApiPath}?*`);
+        patterns.push(`strapi:*:${baseApiPath}/*?*`);
+      }
+
+      // Remove duplicates and invalid patterns
+      const uniquePatterns = [...new Set(patterns.filter(p => p && !p.includes('undefined') && p.length > 0))];
+
+      let totalDeleted = 0;
+      for (const pattern of uniquePatterns) {
+        const deleted = await this.cacheService.deleteByPattern(pattern);
+        totalDeleted += deleted;
+        if (deleted > 0) {
+          this.logger.debug(`Invalidated ${deleted} cache entries matching pattern: ${pattern}`);
+        }
+      }
+
+      if (totalDeleted > 0) {
+        this.logger.log(`✓ Cache invalidated: ${totalDeleted} entries deleted for ${url} (${method})`);
+      } else {
+        this.logger.debug(`No cache entries found to invalidate for ${url} (patterns tried: ${uniquePatterns.join(', ')})`);
+      }
+
+      return totalDeleted;
+    } catch (error) {
+      this.logger.warn(`Failed to invalidate cache for ${url}: ${error.message}`);
+      return 0;
+    }
   }
 }

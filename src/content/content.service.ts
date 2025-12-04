@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException, BadRequestException, HttpException, HttpStatus, Logger } from '@nestjs/common';
+import { Injectable, NotFoundException, BadRequestException, HttpException, HttpStatus, Logger, ForbiddenException } from '@nestjs/common';
 import { ProxyUserService } from '../proxy/proxy-user.service';
 import { CreateContentTypeDto } from './dto/create-content-type.dto';
 
@@ -19,10 +19,10 @@ export class ContentService {
     if (error.response) {
       const statusCode = error.response.status || HttpStatus.INTERNAL_SERVER_ERROR;
       const errorData = error.response.data;
-      
+
       // Try to extract error message from various Strapi error formats
       let message = 'An error occurred while processing your request';
-      
+
       if (errorData?.error?.message) {
         message = errorData.error.message;
       } else if (errorData?.message) {
@@ -38,7 +38,7 @@ export class ContentService {
       } else if (error.response.statusText) {
         message = error.response.statusText;
       }
-      
+
       return { message, statusCode };
     } else if (error.message) {
       return { message: error.message, statusCode: HttpStatus.INTERNAL_SERVER_ERROR };
@@ -63,7 +63,7 @@ export class ContentService {
    */
   private async getPluralName(contentTypeParam: string, userRole: string): Promise<string> {
     const paramLower = contentTypeParam.toLowerCase();
-    
+
     // Check cache first
     const cached = this.contentTypesCache.get(paramLower);
     if (cached && cached.pluralName) {
@@ -73,23 +73,23 @@ export class ContentService {
     try {
       // Fetch all content types to find the matching one
       const contentTypes = await this.getContentTypes(userRole);
-      
+
       // Try to find match by name, singularName, or pluralName
       const matched = contentTypes.find((ct: any) => {
         return ct.name?.toLowerCase() === paramLower ||
-               ct.singularName?.toLowerCase() === paramLower ||
-               ct.pluralName?.toLowerCase() === paramLower;
+          ct.singularName?.toLowerCase() === paramLower ||
+          ct.pluralName?.toLowerCase() === paramLower;
       });
 
       if (matched) {
         const singular = matched.singularName || matched.name;
         const plural = matched.pluralName;
-        
+
         // If pluralName is missing, throw error - we should never add 's' as fallback
         if (!plural) {
           throw new Error(`Content type '${singular}' is missing pluralName in Strapi schema. Please configure pluralName in Strapi content type builder.`);
         }
-        
+
         // Cache by all possible keys for future lookups
         if (singular) {
           this.contentTypesCache.set(singular.toLowerCase(), { singularName: singular, pluralName: plural });
@@ -100,7 +100,7 @@ export class ContentService {
         if (matched.name) {
           this.contentTypesCache.set(matched.name.toLowerCase(), { singularName: singular, pluralName: plural });
         }
-        
+
         return plural;
       }
     } catch (error) {
@@ -125,123 +125,123 @@ export class ContentService {
       );
 
       // Transform Strapi response to our format
-    // Strapi 5.x content-type-builder returns data in different format
-    // Response might be: { data: [...] } or direct array
-    let contentTypesArray = [];
-    console.log('getContentTypes response..........................');
-    if (Array.isArray(response?.data)) {
-      console.log('response is array..........................');
+      // Strapi 5.x content-type-builder returns data in different format
+      // Response might be: { data: [...] } or direct array
+      let contentTypesArray = [];
+      console.log('getContentTypes response..........................');
+      if (Array.isArray(response?.data)) {
+        console.log('response is array..........................');
 
-      contentTypesArray = response.data;
-    } else if (response?.data?.data && Array.isArray(response.data.data)) {
-      contentTypesArray = response.data.data;
-    } else if (Array.isArray(response)) {
-      contentTypesArray = response;
-    } else {
-      this.logger.warn('Unexpected response format from Strapi content-type-builder:', JSON.stringify(response).substring(0, 200));
-      return [];
-    }
-
-    // Filter content types:
-    // 1. Include both collectionType and singleType
-    // 2. Only visible !== false (exclude hidden content types like plugin::upload.file)
-    // This filters out plugin types and system types that have visible: false
-    const filteredContentTypes = contentTypesArray.filter((strapiType: any) => {
-      const schema = strapiType.schema || strapiType;
-      const kind = schema?.kind || strapiType.kind;
-      const visible = schema?.visible !== undefined ? schema.visible : true; // Default to true if not set
-
-      // Include both collectionType and singleType, but exclude hidden ones (visible !== false)
-      // This excludes plugin types like plugin::upload.file which have visible: false
-      return (kind === 'collectionType' || kind === 'singleType') && visible !== false;
-    });
-    console.log('filteredContentTypes..........................');
-
-    try {
-      const mappedContentTypes = filteredContentTypes.map((strapiType: any, index: number) => {
-        try {
-          console.log(`Mapping content type ${index}:`);
-
-          // Handle different response formats from content-type-builder
-          const schema = strapiType?.schema || strapiType;
-          const uid = strapiType?.uid || schema?.uid || strapiType?.apiID;
-          const apiID = strapiType?.apiID || schema?.apiID;
-
-          // Extract apiID from uid if not directly available
-          let finalApiID = apiID;
-          if (!finalApiID && uid && typeof uid === 'string') {
-            // Handle formats like: "api::article.article" or "plugin::upload.file"
-            const uidParts = uid.split('::');
-            if (uidParts.length > 1) {
-              const afterDoubleColon = uidParts[1];
-              const dotIndex = afterDoubleColon.indexOf('.');
-              finalApiID = dotIndex > 0 ? afterDoubleColon.substring(0, dotIndex) : afterDoubleColon;
-            } else {
-              finalApiID = uid;
-            }
-          }
-
-          if (!finalApiID) {
-            this.logger.warn(`No apiID found for content type at index ${index}`, { uid, apiID, strapiType });
-            finalApiID = 'unknown';
-          }
-
-          const info = schema?.info || strapiType?.info || {};
-          const attributes = schema?.attributes || strapiType?.attributes || {};
-
-          // Extract singularName and pluralName from schema
-          // IMPORTANT: Never add 's' as fallback - only use Strapi's schema values
-          const singularName = info?.singularName || schema?.singularName || finalApiID;
-          const pluralName = info?.pluralName || schema?.pluralName;
-          
-          // If pluralName is missing, log warning but don't add 's' - this should not happen in properly configured Strapi
-          if (!pluralName) {
-            this.logger.warn(`Content type ${finalApiID} is missing pluralName in Strapi schema. This may cause API endpoint issues.`);
-          }
-
-          const result = {
-            id: uid || finalApiID,
-            name: finalApiID, // Keep apiID as name for backward compatibility
-            singularName: singularName,
-            pluralName: pluralName || null, // No fallback - must come from Strapi schema
-            displayName: schema?.displayName || info?.displayName || finalApiID || 'Unknown',
-            description: info?.description || schema?.description || '',
-            attributes: attributes || {},
-            createdAt: strapiType?.createdAt || new Date().toISOString(),
-            updatedAt: strapiType?.updatedAt || new Date().toISOString(),
-          };
-
-          console.log(`Mapped content type ${index} result:`);
-          return result;
-        } catch (mapError: any) {
-          this.logger.error(`Error mapping content type at index ${index}:`, {
-            error: mapError.message,
-            stack: mapError.stack,
-            strapiType: JSON.stringify(strapiType).substring(0, 500),
-          });
-          throw new Error(`Failed to map content type at index ${index}: ${mapError.message}`);
-        }
-      });
-
-      console.log('Successfully mapped all content types:', mappedContentTypes.length);
-      return mappedContentTypes;
-    } catch (error: any) {
-      // If it's already an HttpException, re-throw it
-      if (error instanceof HttpException) {
-        throw error;
-      }
-      this.logger.error('Error in getContentTypes mapping:', {
-        error: error.message,
-        stack: error.stack,
-        filteredCount: filteredContentTypes.length,
-      });
-      // Check if it's a Strapi error
-      if (error.response) {
-        this.handleStrapiError(error, 'Failed to get content types');
+        contentTypesArray = response.data;
+      } else if (response?.data?.data && Array.isArray(response.data.data)) {
+        contentTypesArray = response.data.data;
+      } else if (Array.isArray(response)) {
+        contentTypesArray = response;
       } else {
-        throw new Error(`Failed to process content types: ${error.message}`);
+        this.logger.warn('Unexpected response format from Strapi content-type-builder:', JSON.stringify(response).substring(0, 200));
+        return [];
       }
-    }
+
+      // Filter content types:
+      // 1. Include both collectionType and singleType
+      // 2. Only visible !== false (exclude hidden content types like plugin::upload.file)
+      // This filters out plugin types and system types that have visible: false
+      const filteredContentTypes = contentTypesArray.filter((strapiType: any) => {
+        const schema = strapiType.schema || strapiType;
+        const kind = schema?.kind || strapiType.kind;
+        const visible = schema?.visible !== undefined ? schema.visible : true; // Default to true if not set
+
+        // Include both collectionType and singleType, but exclude hidden ones (visible !== false)
+        // This excludes plugin types like plugin::upload.file which have visible: false
+        return (kind === 'collectionType' || kind === 'singleType') && visible !== false;
+      });
+      console.log('filteredContentTypes..........................');
+
+      try {
+        const mappedContentTypes = filteredContentTypes.map((strapiType: any, index: number) => {
+          try {
+            console.log(`Mapping content type ${index}:`);
+
+            // Handle different response formats from content-type-builder
+            const schema = strapiType?.schema || strapiType;
+            const uid = strapiType?.uid || schema?.uid || strapiType?.apiID;
+            const apiID = strapiType?.apiID || schema?.apiID;
+
+            // Extract apiID from uid if not directly available
+            let finalApiID = apiID;
+            if (!finalApiID && uid && typeof uid === 'string') {
+              // Handle formats like: "api::article.article" or "plugin::upload.file"
+              const uidParts = uid.split('::');
+              if (uidParts.length > 1) {
+                const afterDoubleColon = uidParts[1];
+                const dotIndex = afterDoubleColon.indexOf('.');
+                finalApiID = dotIndex > 0 ? afterDoubleColon.substring(0, dotIndex) : afterDoubleColon;
+              } else {
+                finalApiID = uid;
+              }
+            }
+
+            if (!finalApiID) {
+              this.logger.warn(`No apiID found for content type at index ${index}`, { uid, apiID, strapiType });
+              finalApiID = 'unknown';
+            }
+
+            const info = schema?.info || strapiType?.info || {};
+            const attributes = schema?.attributes || strapiType?.attributes || {};
+
+            // Extract singularName and pluralName from schema
+            // IMPORTANT: Never add 's' as fallback - only use Strapi's schema values
+            const singularName = info?.singularName || schema?.singularName || finalApiID;
+            const pluralName = info?.pluralName || schema?.pluralName;
+
+            // If pluralName is missing, log warning but don't add 's' - this should not happen in properly configured Strapi
+            if (!pluralName) {
+              this.logger.warn(`Content type ${finalApiID} is missing pluralName in Strapi schema. This may cause API endpoint issues.`);
+            }
+
+            const result = {
+              id: uid || finalApiID,
+              name: finalApiID, // Keep apiID as name for backward compatibility
+              singularName: singularName,
+              pluralName: pluralName || null, // No fallback - must come from Strapi schema
+              displayName: schema?.displayName || info?.displayName || finalApiID || 'Unknown',
+              description: info?.description || schema?.description || '',
+              attributes: attributes || {},
+              createdAt: strapiType?.createdAt || new Date().toISOString(),
+              updatedAt: strapiType?.updatedAt || new Date().toISOString(),
+            };
+
+            console.log(`Mapped content type ${index} result:`);
+            return result;
+          } catch (mapError: any) {
+            this.logger.error(`Error mapping content type at index ${index}:`, {
+              error: mapError.message,
+              stack: mapError.stack,
+              strapiType: JSON.stringify(strapiType).substring(0, 500),
+            });
+            throw new Error(`Failed to map content type at index ${index}: ${mapError.message}`);
+          }
+        });
+
+        console.log('Successfully mapped all content types:', mappedContentTypes.length);
+        return mappedContentTypes;
+      } catch (error: any) {
+        // If it's already an HttpException, re-throw it
+        if (error instanceof HttpException) {
+          throw error;
+        }
+        this.logger.error('Error in getContentTypes mapping:', {
+          error: error.message,
+          stack: error.stack,
+          filteredCount: filteredContentTypes.length,
+        });
+        // Check if it's a Strapi error
+        if (error.response) {
+          this.handleStrapiError(error, 'Failed to get content types');
+        } else {
+          throw new Error(`Failed to process content types: ${error.message}`);
+        }
+      }
     } catch (error: any) {
       // If it's already an HttpException, re-throw it
       if (error instanceof HttpException) {
@@ -522,13 +522,13 @@ export class ContentService {
   async getContentItems(contentType: string, params: any, userRole: string) {
     // Get the correct plural name for the content type (e.g., "studies" not "studys")
     const pluralName = await this.getPluralName(contentType, userRole);
-    
+
     // Add 'status': 'draft' to include both published and draft content in Strapi 5.x
     const queryParams = new URLSearchParams({
       'status': 'draft', // Include both published and draft content
       ...params, // Merge with any additional params from frontend
     });
-    
+
     const url = `/api/${pluralName}?${queryParams.toString()}`;
 
     try {
@@ -549,14 +549,24 @@ export class ContentService {
   async getContentItem(contentType: string, id: string, userRole: string) {
     // Get the correct plural name for the content type (e.g., "studies" not "studys")
     const pluralName = await this.getPluralName(contentType, userRole);
-    
+
+    // Viewer role can only access published content
+    // Admin, Editor, and Author roles can access both published and draft content
+    const isViewer = userRole.toLowerCase() === 'viewer';
+
     // Directly call Strapi - throw error if fails
-    // In Strapi 5.x, try numeric ID first with status=draft to include draft content, then try with publicationState=preview
+    // In Strapi 5.x, try numeric ID first
     try {
-      // First try: Get content by numeric ID with status=draft to include both published and draft
+      // For viewers: Only try published content (no status parameter)
+      // For other roles: Try with status=draft to include both published and draft
+      let url = `/api/${pluralName}/${id}`;
+      if (!isViewer) {
+        url += '?status=draft'; // Include draft content for non-viewers
+      }
+
       const response = await this.proxyUserService.forwardRequestToStrapi(
         'GET',
-        `/api/${pluralName}/${id}?status=draft`,
+        url,
         undefined,
         userRole,
       );
@@ -564,8 +574,47 @@ export class ContentService {
       console.log('response..........................', response);
       return response;
     } catch (error: any) {
-      // If 404, try with publicationState=preview to include draft content
-      if (error.response?.status === 404) {
+      // Log the error for debugging
+      this.logger.error(`Error getting content item ${id} from ${contentType} (role: ${userRole}):`, {
+        status: error.response?.status,
+        statusText: error.response?.statusText,
+        message: error.message,
+        url: error.config?.url,
+      });
+
+      // For viewers, if 403 (Forbidden) or 401 (Unauthorized), the content might be draft or token issue
+      // For 404, try alternative methods
+      if (isViewer) {
+        if (error.response?.status === 403 || error.response?.status === 401) {
+          // Viewer doesn't have permission - might be draft content or token issue
+          this.logger.warn(`Viewer: Access denied (${error.response?.status}) for ${id}. Content might be in draft status.`);
+          throw new ForbiddenException(`You don't have permission to access this content. It may be in draft status.`);
+        } else if (error.response?.status === 404) {
+          // Try using documentId filter for published content
+          this.logger.debug(`Viewer: Content item ${id} not found, trying documentId filter for published content`);
+          try {
+            const response = await this.proxyUserService.forwardRequestToStrapi(
+              'GET',
+              `/api/${pluralName}?filters[documentId][$eq]=${id}`,
+              undefined,
+              userRole,
+            );
+            // If found, return the first item
+            if (response?.data && Array.isArray(response.data) && response.data.length > 0) {
+              return { data: response.data[0] };
+            }
+            throw new NotFoundException(`Content item with ID '${id}' not found`);
+          } catch (docIdError: any) {
+            this.logger.error(`Viewer: Failed to get content item ${id} from ${contentType}:`, {
+              documentIdError: docIdError.response?.status,
+            });
+            throw new NotFoundException(`Content item with ID '${id}' not found in content type '${contentType}'`);
+          }
+        }
+      }
+
+      // For non-viewers: If 404, try with publicationState=preview to include draft content
+      if (!isViewer && error.response?.status === 404) {
         this.logger.debug(`Content item ${id} not found with status=draft, trying with publicationState=preview`);
         try {
           const response = await this.proxyUserService.forwardRequestToStrapi(
@@ -601,6 +650,7 @@ export class ContentService {
           }
         }
       }
+
       // Re-throw non-404 errors with proper error handling
       this.handleStrapiError(error, `Failed to get content item ${id} from ${contentType}`);
     }
@@ -609,7 +659,7 @@ export class ContentService {
   async createContentItem(contentType: string, data: any, userRole: string) {
     // Get the correct plural name for the content type (e.g., "studies" not "studys")
     const pluralName = await this.getPluralName(contentType, userRole);
-    
+
     try {
       // Directly call Strapi - throw error if fails
       const response = await this.proxyUserService.forwardRequestToStrapi(
@@ -628,7 +678,7 @@ export class ContentService {
   async updateContentItem(contentType: string, id: string, data: any, userRole: string) {
     // Get the correct plural name for the content type (e.g., "studies" not "studys")
     const pluralName = await this.getPluralName(contentType, userRole);
-    
+
     try {
       // Directly call Strapi - throw error if fails
       const response = await this.proxyUserService.forwardRequestToStrapi(
@@ -647,7 +697,7 @@ export class ContentService {
   async deleteContentItem(contentType: string, id: string, userRole: string) {
     // Get the correct plural name for the content type (e.g., "studies" not "studys")
     const pluralName = await this.getPluralName(contentType, userRole);
-    
+
     try {
       // Directly call Strapi - throw error if fails
       await this.proxyUserService.forwardRequestToStrapi(

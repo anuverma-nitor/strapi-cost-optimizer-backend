@@ -1,22 +1,26 @@
-import { Controller, Post, Get, Body, UseGuards, Request } from '@nestjs/common';
+import { Controller, Post, Get, Body, UseGuards, Request, UnauthorizedException } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiResponse, ApiBearerAuth, ApiBody } from '@nestjs/swagger';
 import { AuthService } from './auth.service';
 import { RegisterDto } from './dto/register.dto';
 import { LoginDto } from './dto/login.dto';
+import { RefreshTokenDto } from './dto/refresh-token.dto';
 import { JwtAuthGuard } from './guards/jwt-auth.guard';
 import { CombinedAuthGuard } from './guards/combined-auth.guard';
 import { RolesGuard, Roles } from './guards/roles.guard';
+import { RateLimit } from '../common/guards/rate-limit.guard';
 
 @ApiTags('Authentication')
 @Controller('api/auth')
 export class AuthController {
-  constructor(private readonly authService: AuthService) {}
+  constructor(private readonly authService: AuthService) { }
 
   @Post('register')
+  @RateLimit(60000, 5, 'Too many registration attempts. Please try again later.') // 5 requests per minute
   @ApiOperation({ summary: 'Register a new user' })
   @ApiResponse({ status: 201, description: 'User successfully registered' })
   @ApiResponse({ status: 400, description: 'Bad request - validation failed' })
   @ApiResponse({ status: 409, description: 'User already exists' })
+  @ApiResponse({ status: 429, description: 'Too many requests' })
   @ApiBody({ type: RegisterDto })
   async register(@Body() registerDto: RegisterDto, @Request() req) {
     console.log(`[AuthController] POST ${req.url || '/api/auth/register'}`);
@@ -24,9 +28,11 @@ export class AuthController {
   }
 
   @Post('login')
+  @RateLimit(60000, 5, 'Too many login attempts. Please try again later.') // 5 requests per minute
   @ApiOperation({ summary: 'Login user' })
   @ApiResponse({ status: 200, description: 'User successfully logged in' })
   @ApiResponse({ status: 401, description: 'Invalid credentials' })
+  @ApiResponse({ status: 429, description: 'Too many requests' })
   @ApiBody({ type: LoginDto })
   async login(@Body() loginDto: LoginDto, @Request() req) {
     console.log(`[AuthController] POST ${req.url || '/api/auth/login'}`);
@@ -44,7 +50,7 @@ export class AuthController {
     return this.authService.getCurrentUser(req.user.userId);
   }
 
-  
+
   @Get('users')
   @ApiBearerAuth('JWT-auth')
   @ApiOperation({ summary: 'Get all users (admin and editor only)' })
@@ -79,5 +85,40 @@ export class AuthController {
   async getSessionStats(@Request() req) {
     console.log(`[AuthController] GET ${req.url || '/api/auth/sessions/stats'}`);
     return this.authService.getSessionStats();
+  }
+
+  @Post('refresh')
+  @RateLimit(60000, 10, 'Too many refresh attempts. Please try again later.') // 10 requests per minute
+  @ApiOperation({ summary: 'Refresh JWT token before expiration' })
+  @ApiResponse({ status: 200, description: 'Token refreshed successfully' })
+  @ApiResponse({ status: 401, description: 'Invalid or expired token' })
+  @ApiResponse({ status: 429, description: 'Too many requests' })
+  @ApiBody({ type: RefreshTokenDto, required: false })
+  async refreshToken(@Request() req, @Body() refreshTokenDto?: RefreshTokenDto) {
+    console.log(`[AuthController] POST ${req.url || '/api/auth/refresh'}`);
+
+    // Get token from body or Authorization header
+    let token: string | undefined = refreshTokenDto?.token;
+
+    if (!token) {
+      const authHeader = req.headers['authorization'];
+      if (authHeader && authHeader.startsWith('Bearer ')) {
+        token = authHeader.substring(7);
+      }
+    }
+
+    if (!token) {
+      throw new UnauthorizedException('Token not provided');
+    }
+
+    // If user is authenticated via guard, use their userId for validation
+    const userId = req.user?.userId;
+
+    const result = await this.authService.refreshToken(token, userId);
+    return {
+      jwt: result.jwt,
+      expiresAt: result.expiresAt,
+      expiresIn: Math.floor((result.expiresAt - Date.now()) / 1000), // seconds until expiration
+    };
   }
 }

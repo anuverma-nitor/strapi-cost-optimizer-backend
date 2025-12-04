@@ -1,11 +1,10 @@
 import { Module } from '@nestjs/common';
 import { ProxyUserService } from './proxy-user.service';
 import { KeyVaultModule } from '../keyvault/keyvault.module';
-// import { RedisModule } from '../redis/redis.module'; // Commented out - will use Redis later
+import { RedisModule } from '../redis/redis.module';
 
 @Module({
-  imports: [KeyVaultModule],
-  // imports: [RedisModule], // Commented out - will use Redis later
+  imports: [KeyVaultModule, RedisModule],
   providers: [ProxyUserService],
   exports: [ProxyUserService],
 })

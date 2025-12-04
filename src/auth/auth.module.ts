@@ -12,6 +12,8 @@ import { AzureEasyAuthGuard } from './guards/azure-easy-auth.guard';
 import { CombinedAuthGuard } from './guards/combined-auth.guard';
 import { User } from './entities/user.entity';
 import { JwtAuthGuard } from './guards/jwt-auth.guard';
+import { RateLimitGuard } from '../common/guards/rate-limit.guard';
+import { TokenRefreshGuard } from './guards/token-refresh.guard';
 
 @Module({
   imports: [
@@ -36,8 +38,17 @@ import { JwtAuthGuard } from './guards/jwt-auth.guard';
     SessionService,
     AzureEasyAuthGuard,
     CombinedAuthGuard,
-    JwtAuthGuard
+    JwtAuthGuard,
+    RateLimitGuard,
+    TokenRefreshGuard,
   ],
-  exports: [AuthService, SessionService, AzureEasyAuthGuard, CombinedAuthGuard],
+  exports: [
+    AuthService,
+    SessionService,
+    AzureEasyAuthStrategy,
+    AzureEasyAuthGuard,
+    CombinedAuthGuard,
+    JwtAuthGuard,
+  ],
 })
-export class AuthModule {}
+export class AuthModule { }

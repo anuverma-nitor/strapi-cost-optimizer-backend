@@ -2,13 +2,16 @@ import { Controller, Get, UseGuards, Request } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiResponse, ApiBearerAuth } from '@nestjs/swagger';
 import { DashboardService } from './dashboard.service';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
+import { use } from 'passport';
+import { AzureEasyAuthGuard } from '../auth/guards/azure-easy-auth.guard';
 
 @ApiTags('Dashboard')
 @ApiBearerAuth('JWT-auth')
 @Controller('api/dashboard')
 @UseGuards(JwtAuthGuard)
+@UseGuards(AzureEasyAuthGuard)
 export class DashboardController {
-  constructor(private readonly dashboardService: DashboardService) {}
+  constructor(private readonly dashboardService: DashboardService) { }
 
   @Get('stats')
   @ApiOperation({ summary: 'Get dashboard statistics' })

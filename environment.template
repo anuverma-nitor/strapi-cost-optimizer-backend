@@ -13,7 +13,12 @@ DB_NAME=strapi_cost_optimizer
 JWT_SECRET=your-secret-key-change-this-in-production
 JWT_EXPIRES_IN=7d
 
-# Redis Configuration (for proxy JWT caching)
+# Redis Configuration (for caching to avoid rate limiting)
+# Redis is used for:
+# - JWT token caching (6 days TTL)
+# - Strapi API response caching (5 minutes - 1 hour TTL)
+# - Rate limiting prevention
+# If Redis is not available, the app will fall back to in-memory caching
 REDIS_HOST=localhost
 REDIS_PORT=6379
 REDIS_PASSWORD=
@@ -23,6 +28,22 @@ REDIS_PASSWORD=
 # then fallback to .env file if Key Vault is unavailable or secret not found.
 # Format: https://<vault-name>.vault.azure.net/
 AZURE_KEY_VAULT_URL=
+
+# Azure Authentication (Required if using Key Vault)
+# DefaultAzureCredential will try these methods in order:
+# 1. Environment variables (set below for Service Principal)
+# 2. Managed Identity (when running on Azure)
+# 3. Azure CLI (az login)
+# 4. Visual Studio Code
+# 5. Azure PowerShell
+
+# Option 1: Service Principal (for local development or non-Azure deployments)
+# AZURE_CLIENT_ID=your-client-id
+# AZURE_CLIENT_SECRET=your-client-secret
+# AZURE_TENANT_ID=your-tenant-id
+
+# Option 2: For Azure deployments, use Managed Identity (no env vars needed)
+# Option 3: For local development, use: az login
 
 # Strapi Configuration (Required for proxy user system)
 STRAPI_URL=http://localhost:1337

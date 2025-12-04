@@ -15,7 +15,7 @@ export class AuthService {
     private usersRepository: Repository<User>,
     private jwtService: JwtService,
     private sessionService: SessionService,
-  ) {}
+  ) { }
 
   async register(registerDto: RegisterDto) {
     // Check if user already exists
@@ -49,9 +49,9 @@ export class AuthService {
     const savedUser = await this.usersRepository.save(user);
 
     // Generate token with role
-    const payload = { 
-      sub: savedUser.id, 
-      email: savedUser.email, 
+    const payload = {
+      sub: savedUser.id,
+      email: savedUser.email,
       username: savedUser.username,
       role: savedUser.role,
     };
@@ -101,9 +101,9 @@ export class AuthService {
     }
 
     // Generate token with role
-    const payload = { 
-      sub: user.id, 
-      email: user.email, 
+    const payload = {
+      sub: user.id,
+      email: user.email,
       username: user.username,
       role: user.role,
     };
@@ -153,5 +153,85 @@ export class AuthService {
 
   async getSessionStats() {
     return this.sessionService.getSessionStats();
+  }
+
+  /**
+   * Refresh JWT token before expiration
+   * Validates the current token and issues a new one with extended expiration
+   */
+  async refreshToken(currentToken: string, userId?: string): Promise<{ jwt: string; expiresAt: number }> {
+    try {
+      // Verify the current token (allow expired tokens for refresh)
+      let payload: any;
+      try {
+        payload = this.jwtService.verify(currentToken, { ignoreExpiration: true });
+      } catch (error) {
+        throw new UnauthorizedException('Invalid token');
+      }
+
+      // If userId is provided, verify it matches the token
+      if (userId && payload.sub !== userId) {
+        throw new UnauthorizedException('Token user mismatch');
+      }
+
+      // Get user from database to ensure they still exist and are not blocked
+      const user = await this.usersRepository.findOne({
+        where: { id: payload.sub },
+      });
+
+      if (!user) {
+        throw new UnauthorizedException('User not found');
+      }
+
+      if (user.blocked) {
+        throw new UnauthorizedException('Account is blocked');
+      }
+
+      // Generate new token with updated expiration
+      const newPayload = {
+        sub: user.id,
+        email: user.email,
+        username: user.username,
+        role: user.role,
+      };
+      const newJwt = this.jwtService.sign(newPayload);
+
+      // Calculate expiration time
+      const expiresIn = this.jwtService.decode(newJwt)['exp'] * 1000; // Convert to milliseconds
+      const expiresAt = expiresIn;
+
+      // Optionally extend session if sessionId is available
+      // This would require passing sessionId, which we can do via request context
+
+      return {
+        jwt: newJwt,
+        expiresAt,
+      };
+    } catch (error) {
+      if (error instanceof UnauthorizedException) {
+        throw error;
+      }
+      throw new UnauthorizedException('Failed to refresh token');
+    }
+  }
+
+  /**
+   * Check if token is close to expiration (within threshold)
+   */
+  isTokenNearExpiration(token: string, thresholdMs: number = 24 * 60 * 60 * 1000): boolean {
+    try {
+      const decoded = this.jwtService.decode(token) as any;
+      if (!decoded || !decoded.exp) {
+        return true; // If can't decode, consider it expired
+      }
+
+      const expirationTime = decoded.exp * 1000; // Convert to milliseconds
+      const now = Date.now();
+      const timeUntilExpiration = expirationTime - now;
+
+      return timeUntilExpiration < thresholdMs && timeUntilExpiration > 0;
+    } catch (error) {
+      return true; // If error, consider it expired
+    }
   }
 }
