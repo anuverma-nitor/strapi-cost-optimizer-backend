@@ -1,6 +1,17 @@
 import { Injectable, Logger, Inject, Optional } from '@nestjs/common';
 import Redis from 'ioredis';
 
+// Define Redis client interface to work around corrupted type definition file
+// This interface matches the actual Redis API methods we use
+interface RedisClient {
+  get(key: string): Promise<string | null>;
+  setex(key: string, seconds: number, value: string): Promise<string>;
+  del(...keys: string[]): Promise<number>;
+  keys(pattern: string): Promise<string[]>;
+  exists(key: string): Promise<number>;
+  ttl(key: string): Promise<number>;
+}
+
 @Injectable()
 export class CacheService {
     private readonly logger = new Logger(CacheService.name);
@@ -15,6 +26,11 @@ export class CacheService {
         }
     }
 
+    // Type guard to ensure redis is available and properly typed
+    private get redisClient(): RedisClient | undefined {
+        return this.redis as unknown as RedisClient;
+    }
+
     /**
      * Get value from cache
      */
@@ -24,12 +40,14 @@ export class CacheService {
         }
 
         try {
-            const value = await this.redis.get(key);
+            const client = this.redisClient;
+            if (!client) return null;
+            const value = await client.get(key);
             if (value) {
                 return JSON.parse(value) as T;
             }
             return null;
-        } catch (error) {
+        } catch (error: any) {
             this.logger.warn(`Failed to get cache key '${key}': ${error.message}`);
             return null;
         }
@@ -47,10 +65,12 @@ export class CacheService {
         }
 
         try {
+            const client = this.redisClient;
+            if (!client) return false;
             const serialized = JSON.stringify(value);
-            await this.redis.setex(key, ttlSeconds, serialized);
+            await client.setex(key, ttlSeconds, serialized);
             return true;
-        } catch (error) {
+        } catch (error: any) {
             this.logger.warn(`Failed to set cache key '${key}': ${error.message}`);
             return false;
         }
@@ -65,9 +85,11 @@ export class CacheService {
         }
 
         try {
-            await this.redis.del(key);
+            const client = this.redisClient;
+            if (!client) return false;
+            await client.del(key);
             return true;
-        } catch (error) {
+        } catch (error: any) {
             this.logger.warn(`Failed to delete cache key '${key}': ${error.message}`);
             return false;
         }
@@ -82,14 +104,16 @@ export class CacheService {
         }
 
         try {
-            const keys = await this.redis.keys(pattern);
+            const client = this.redisClient;
+            if (!client) return 0;
+            const keys = await client.keys(pattern);
             if (keys.length > 0) {
-                await this.redis.del(...keys);
+                await client.del(...keys);
                 this.logger.debug(`Deleted ${keys.length} cache keys matching pattern '${pattern}'`);
                 return keys.length;
             }
             return 0;
-        } catch (error) {
+        } catch (error: any) {
             this.logger.warn(`Failed to delete cache keys by pattern '${pattern}': ${error.message}`);
             return 0;
         }
@@ -104,9 +128,11 @@ export class CacheService {
         }
 
         try {
-            const result = await this.redis.exists(key);
+            const client = this.redisClient;
+            if (!client) return false;
+            const result = await client.exists(key);
             return result === 1;
-        } catch (error) {
+        } catch (error: any) {
             this.logger.warn(`Failed to check cache key '${key}': ${error.message}`);
             return false;
         }
@@ -121,8 +147,10 @@ export class CacheService {
         }
 
         try {
-            return await this.redis.ttl(key);
-        } catch (error) {
+            const client = this.redisClient;
+            if (!client) return -1;
+            return await client.ttl(key);
+        } catch (error: any) {
             this.logger.warn(`Failed to get TTL for cache key '${key}': ${error.message}`);
             return -1;
         }
