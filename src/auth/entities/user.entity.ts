@@ -29,6 +29,9 @@ export class User {
   @Column({ type: 'varchar', length: 20, default: 'viewer' })
   role: string; // admin, editor, author, viewer
 
+  @Column({ default: 0 })
+  strapi_role_id: number;
+
   @Column({ default: false })
   blocked: boolean;
 

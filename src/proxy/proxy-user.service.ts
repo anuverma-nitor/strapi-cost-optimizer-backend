@@ -4,11 +4,12 @@ import Redis from 'ioredis';
 import axios, { AxiosInstance } from 'axios';
 import { KeyVaultService } from '../keyvault/keyvault.service';
 import { CacheService } from '../redis/cache.service';
+import { jwtDecode } from 'jwt-decode';
 
 interface ProxyUser {
   email: string; // Admin users use email for login
   password: string;
-  role: string;
+  role: string[];
 }
 
 interface CachedJWT {
@@ -26,7 +27,7 @@ export class ProxyUserService implements OnApplicationBootstrap {
   // Role-based API Tokens for /api/* endpoints (created in Strapi Admin → Settings → API Tokens)
   private apiTokens: Map<string, string> = new Map();
   private proxyUsers: ProxyUser[] = [
-    { email: process.env.STRAPI_SUPER_ADMIN_PROXY_EMAIL, password: process.env.STRAPI_SUPER_ADMIN_PROXY_PASSWORD, role: 'Super Admin' },
+    { email: process.env.STRAPI_SUPER_ADMIN_PROXY_EMAIL, password: process.env.STRAPI_SUPER_ADMIN_PROXY_PASSWORD, role: ['Super Admin', 'admin', 'editor', 'author', 'viewer'] as string[] },
 
   ];
 
@@ -79,10 +80,12 @@ export class ProxyUserService implements OnApplicationBootstrap {
     try {
       // Use /admin/login for admin users (Strapi Admin Panel)
       // This gives us admin JWT tokens for all Strapi API calls
+
       const response = await this.strapiClient.post('/admin/login', {
         email: proxyUser.email,
         password: proxyUser.password,
       });
+
 
       // Handle different response formats from Strapi admin login
       const token = response.data?.data?.token || response.data?.token;
@@ -103,27 +106,95 @@ export class ProxyUserService implements OnApplicationBootstrap {
 
   private async cacheProxyJWT(role: string, jwt: string) {
     const key = this.cacheService?.generateJwtCacheKey(role) || `proxy_jwt:${role}`;
-    const ttlSeconds = 6 * 24 * 60 * 60; // 6 days (Strapi JWTs typically expire in 7 days)
 
-    // Try Redis first
+    // -----------------------------------------------------------
+    // 1. Decode JWT
+    // -----------------------------------------------------------
+    let decoded: any;
+    try {
+      decoded = jwtDecode(jwt); // contains { exp: <timestamp>, ... }
+    } catch (err) {
+      this.logger.error(`Failed to decode JWT: ${err.message}`);
+      return;
+    }
+
+    if (!decoded.exp) {
+      this.logger.error("JWT does not include 'exp'. Cannot cache.");
+      return;
+    }
+
+    const now = Math.floor(Date.now() / 1000);
+    const ttlSeconds = decoded.exp - now;
+
+    // -----------------------------------------------------------
+    // 2. If token is already expired → do not cache
+    // -----------------------------------------------------------
+    if (ttlSeconds <= 0) {
+      this.logger.warn(
+        `JWT for role ${role} is expired. exp=${decoded.exp}, now=${now}. generating new token`
+      );
+      const newJwt = await this.strapiClient.post('/admin/access-token', {});
+      jwt = newJwt?.data?.token;
+    }
+
+    // -----------------------------------------------------------
+    // Prepare data object
+    // -----------------------------------------------------------
+    const data = {
+      token: jwt,
+      expiresAt: decoded.exp * 1000, // convert sec → ms
+    };
+
+    // -----------------------------------------------------------
+    // 3. Try Redis Cache
+    // -----------------------------------------------------------
     if (this.cacheService?.isEnabled()) {
       try {
-        await this.cacheService.set(key, { token: jwt, expiresAt: Date.now() + (ttlSeconds * 1000) }, ttlSeconds);
-        this.logger.log(`Cached JWT for role ${role} in Redis (expires in 6 days)`);
+        await this.cacheService.set(key, data, ttlSeconds);
+        this.logger.log(
+          `Cached JWT for role ${role} in Redis (TTL = ${ttlSeconds}s)`
+        );
         return;
-      } catch (error) {
-        this.logger.warn(`Failed to cache JWT in Redis: ${error.message}. Falling back to in-memory cache.`);
+      } catch (err) {
+        this.logger.warn(
+          `Failed to cache JWT in Redis: ${err.message}. Falling back to memory.`
+        );
       }
     }
 
-    // Fallback to in-memory cache
-    const expiresAt = Date.now() + (ttlSeconds * 1000);
-    this.jwtCache.set(role, {
-      token: jwt,
-      expiresAt: expiresAt,
-    });
-    this.logger.log(`Cached JWT for role ${role} in memory (expires in 6 days)`);
+    // -----------------------------------------------------------
+    // 4. Fallback: In-memory cache
+    // -----------------------------------------------------------
+    this.jwtCache.set(role, data);
+
+    this.logger.log(
+      `Cached JWT for role ${role} in memory (TTL = ${ttlSeconds}s)`
+    );
   }
+
+  // private async cacheProxyJWT(role: string, jwt: string) {
+  //   const key = this.cacheService?.generateJwtCacheKey(role) || `proxy_jwt:${role}`;
+  //   const ttlSeconds = 6 * 24 * 60 * 60; // 6 days (Strapi JWTs typically expire in 7 days)
+
+  //   // Try Redis first
+  //   if (this.cacheService?.isEnabled()) {
+  //     try {
+  //       await this.cacheService.set(key, { token: jwt, expiresAt: Date.now() + (ttlSeconds * 1000) }, ttlSeconds);
+  //       this.logger.log(`Cached JWT for role ${role} in Redis (expires in 6 days)`);
+  //       return;
+  //     } catch (error) {
+  //       this.logger.warn(`Failed to cache JWT in Redis: ${error.message}. Falling back to in-memory cache.`);
+  //     }
+  //   }
+
+  //   // Fallback to in-memory cache
+  //   const expiresAt = Date.now() + (ttlSeconds * 1000);
+  //   this.jwtCache.set(role, {
+  //     token: jwt,
+  //     expiresAt: expiresAt,
+  //   });
+  //   this.logger.log(`Cached JWT for role ${role} in memory (expires in 6 days)`);
+  // }
 
   async getProxyJWT(role: string): Promise<string> {
     const key = this.cacheService?.generateJwtCacheKey(role) || `proxy_jwt:${role}`;
@@ -168,18 +239,16 @@ export class ProxyUserService implements OnApplicationBootstrap {
     // If JWT not found in cache, authenticate the proxy user and cache it
     if (!jwt) {
       this.logger.log(`JWT not found in cache for role ${role}, authenticating proxy user...`);
-      const proxyUser = this.proxyUsers.find((u) => u.role === role);
+      const proxyUser = this.proxyUsers.find((u) => u.role.includes(role));
 
-      if (!proxyUser) {
-        throw new Error(`Proxy user for role ${role} not found`);
-      }
-
-      try {
-        jwt = await this.authenticateProxyUser(proxyUser);
-        await this.cacheProxyJWT(role, jwt);
-        this.logger.log(`✓ Authenticated and cached JWT for proxy user ${proxyUser.email} (${role})`);
-      } catch (error) {
-        throw new Error(`Failed to authenticate proxy user for role ${role}: ${error.message}`);
+      if (proxyUser) {
+        try {
+          jwt = await this.authenticateProxyUser(proxyUser);
+          await this.cacheProxyJWT(role, jwt);
+          this.logger.log(`✓ Authenticated and cached JWT for proxy user ${proxyUser.email} (${role})`);
+        } catch (error) {
+          throw new Error(`Failed to authenticate proxy user for role ${role}: ${error.message}`);
+        }
       }
     }
 
@@ -195,8 +264,6 @@ export class ProxyUserService implements OnApplicationBootstrap {
     // Map role to API token
     // Normalize role name (handle variations like 'super admin', 'Super Admin', etc.)
     let roleKey = role;
-
-    console.log("roleSSSS", role)
 
     // Handle role name variations
     if (role.toLowerCase() === 'super admin') {
@@ -250,6 +317,8 @@ export class ProxyUserService implements OnApplicationBootstrap {
     let authToken: string;
     const isContentTypeBuilder = url.includes('/content-type-builder/');
     const isAdminEndpoint = url.includes('/admin/');
+
+    console.log("isAdminEndpoint", isAdminEndpoint)
 
     if (isAdminEndpoint) {
       // Use admin JWT token for /admin/* endpoints
@@ -326,14 +395,14 @@ export class ProxyUserService implements OnApplicationBootstrap {
     if (shouldCache && responseData) {
       const cacheKey = this.cacheService.generateStrapiCacheKey(method, url, proxyRole);
       // Different TTL based on endpoint type
-      let ttlSeconds = 300; // Default 5 minutes
+      let ttlSeconds = 60; // Default 1 minutes
 
       if (isContentTypeBuilder) {
         // Content types change infrequently, cache longer
         ttlSeconds = 3600; // 1 hour
       } else if (url.includes('/api/')) {
         // Regular API content, cache for 5 minutes
-        ttlSeconds = 300; // 5 minutes
+        ttlSeconds = 60; // 1 minutes
       }
 
       try {

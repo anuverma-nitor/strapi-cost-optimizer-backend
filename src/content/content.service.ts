@@ -2,6 +2,28 @@ import { Injectable, NotFoundException, BadRequestException, HttpException, Http
 import { ProxyUserService } from '../proxy/proxy-user.service';
 import { CreateContentTypeDto } from './dto/create-content-type.dto';
 
+interface PermissionData {
+  id: number;
+  action: string;
+  subject: string | null;
+  properties: {
+    fields?: string[];
+  };
+  conditions: string[];
+}
+
+interface ContentTypeData {
+  id: string;
+  name: string;
+  singularName: string;
+  pluralName: string | null;
+  displayName: string;
+  description: string;
+  attributes: Record<string, any>;
+  createdAt: string;
+  updatedAt: string;
+}
+
 @Injectable()
 export class ContentService {
   private readonly logger = new Logger(ContentService.name);
@@ -10,6 +32,52 @@ export class ContentService {
   constructor(
     private proxyUserService: ProxyUserService,
   ) { }
+
+  /**
+   * Filter content types based on admin permissions
+   * Only keeps content types that have a matching subject in permissions
+   * and filters attributes to only include allowed fields from properties.fields
+   */
+  private filterContentTypesByPermissions(
+    contentTypes: ContentTypeData[],
+    permissionResponse: { data: PermissionData[] }
+  ): ContentTypeData[] {
+    // Build a map of subject -> Set of allowed fields
+    // Combines fields from all permissions (create, read, update) for the same subject
+    const permissionMap = new Map<string, Set<string>>();
+
+    permissionResponse.data.forEach((permission) => {
+      if (permission.subject && permission.properties?.fields?.length) {
+        const existingFields = permissionMap.get(permission.subject) || new Set<string>();
+        permission.properties.fields.forEach((field) => existingFields.add(field));
+        permissionMap.set(permission.subject, existingFields);
+      }
+    });
+
+    this.logger.log(`Permission map built with ${permissionMap.size} subjects`);
+
+    // Filter and transform content types
+    return contentTypes
+      .filter((ct) => permissionMap.has(ct.id))
+      .map((ct) => {
+        const allowedFields = permissionMap.get(ct.id)!;
+        const filteredAttributes: Record<string, any> = {};
+
+        // Only include attributes that are in the allowed fields
+        Object.entries(ct.attributes).forEach(([fieldName, fieldConfig]) => {
+          if (allowedFields.has(fieldName)) {
+            filteredAttributes[fieldName] = fieldConfig;
+          }
+        });
+
+        this.logger.log(`Filtered ${ct.id}: ${Object.keys(ct.attributes).length} -> ${Object.keys(filteredAttributes).length} attributes`);
+
+        return {
+          ...ct,
+          attributes: filteredAttributes,
+        };
+      });
+  }
 
   /**
    * Extract error message and status code from Strapi error response
@@ -124,6 +192,28 @@ export class ContentService {
         userRole,
       );
 
+      const strapiRoles = await this.proxyUserService.forwardRequestToStrapi(
+        'GET',
+        '/admin/roles',
+        undefined,
+        userRole,
+      );
+
+      console.log("strapiRoles....", strapiRoles);
+
+      const userRoleName = userRole.charAt(0).toUpperCase() + userRole.slice(1);
+      const userStrapiRoleId = strapiRoles.data.find((role: any) => role.name === userRoleName)?.id || 5;
+
+      console.log("userStrapiRoleId....", userStrapiRoleId);
+
+      const adminPermissionResponse = await this.proxyUserService.forwardRequestToStrapi(
+        'GET',
+        `/admin/roles/${userStrapiRoleId}/permissions`,
+        undefined,
+        userRole,
+      );
+
+      console.log("adminPermissionResponse..........................", adminPermissionResponse);
       // Transform Strapi response to our format
       // Strapi 5.x content-type-builder returns data in different format
       // Response might be: { data: [...] } or direct array
@@ -224,7 +314,17 @@ export class ContentService {
         });
 
         console.log('Successfully mapped all content types:', mappedContentTypes.length);
-        return mappedContentTypes;
+
+        // Filter content types based on user permissions
+        const filteredByPermissions = this.filterContentTypesByPermissions(
+          mappedContentTypes,
+          adminPermissionResponse
+        );
+
+        console.log('Filtered content types by permissions:', filteredByPermissions.length);
+        console.log('Filtered result:', JSON.stringify(filteredByPermissions, null, 2));
+
+        return filteredByPermissions;
       } catch (error: any) {
         // If it's already an HttpException, re-throw it
         if (error instanceof HttpException) {
@@ -256,6 +356,42 @@ export class ContentService {
     }
   }
 
+  /**
+   * Filter a single content type's attributes based on admin permissions
+   */
+  private filterSingleContentTypeByPermissions(
+    contentType: ContentTypeData,
+    permissionResponse: { data: PermissionData[] }
+  ): ContentTypeData | null {
+    // Collect all allowed fields for this content type from permissions
+    const allowedFields = new Set<string>();
+
+    permissionResponse.data.forEach((permission) => {
+      if (permission.subject === contentType.id && permission.properties?.fields?.length) {
+        permission.properties.fields.forEach((field) => allowedFields.add(field));
+      }
+    });
+
+    // If no permissions found for this content type, return null
+    if (allowedFields.size === 0) {
+      this.logger.warn(`No permissions found for content type ${contentType.id}`);
+      return null;
+    }
+
+    // Filter attributes to only include allowed fields
+    const filteredAttributes: Record<string, any> = {};
+    Object.entries(contentType.attributes).forEach(([fieldName, fieldConfig]) => {
+      if (allowedFields.has(fieldName)) {
+        filteredAttributes[fieldName] = fieldConfig;
+      }
+    });
+
+    return {
+      ...contentType,
+      attributes: filteredAttributes,
+    };
+  }
+
   async getContentType(slug: string, userRole: string): Promise<any> {
     // Content-Type Builder API doesn't support getting a single content type by name
     // We need to get all content types and filter by slug/name
@@ -266,6 +402,25 @@ export class ContentService {
         undefined,
         userRole,
       );
+
+      // Get user's Strapi role ID for permission filtering
+      const strapiRoles = await this.proxyUserService.forwardRequestToStrapi(
+        'GET',
+        '/admin/roles',
+        undefined,
+        userRole,
+      );
+
+      const userRoleName = userRole.charAt(0).toUpperCase() + userRole.slice(1);
+      const userStrapiRoleId = strapiRoles.data.find((role: any) => role.name === userRoleName)?.id || 5;
+
+      const adminPermissionResponse = await this.proxyUserService.forwardRequestToStrapi(
+        'GET',
+        `/admin/roles/${userStrapiRoleId}/permissions`,
+        undefined,
+        userRole,
+      );
+
       console.log('getContentType response..........................', response);
       // Handle different response formats
       let contentTypesArray = [];
@@ -304,7 +459,7 @@ export class ContentService {
       const singularName = info?.singularName || strapiType.singularName || contentType.apiID || strapiType.apiID;
       const pluralName = info?.pluralName || strapiType.pluralName || `${contentType.apiID || strapiType.apiID}s`;
 
-      return {
+      const mappedContentType: ContentTypeData = {
         id: contentType.uid || strapiType.uid || strapiType.apiID,
         name: contentType.apiID || strapiType.apiID,
         singularName: singularName,
@@ -315,6 +470,20 @@ export class ContentService {
         createdAt: strapiType.createdAt || contentType.createdAt || new Date().toISOString(),
         updatedAt: strapiType.updatedAt || contentType.updatedAt || new Date().toISOString(),
       };
+
+      // Filter attributes based on user permissions
+      const filteredResult = this.filterSingleContentTypeByPermissions(
+        mappedContentType,
+        adminPermissionResponse
+      );
+
+      if (!filteredResult) {
+        throw new ForbiddenException(`You don't have permission to access content type '${slug}'`);
+      }
+
+      console.log('Filtered single content type:', JSON.stringify(filteredResult, null, 2));
+
+      return filteredResult;
     } catch (error: any) {
       // If it's already an HttpException, re-throw it
       if (error instanceof HttpException) {
