@@ -1,6 +1,17 @@
 import { Injectable, Logger, Inject, Optional } from '@nestjs/common';
 import Redis from 'ioredis';
 
+// Define Redis client interface to work around corrupted type definition file
+// This interface matches the actual Redis API methods we use
+interface RedisClient {
+  zremrangebyscore(key: string, min: number | string, max: number | string): Promise<number>;
+  zcard(key: string): Promise<number>;
+  zrange(key: string, start: number, stop: number, withScores?: 'WITHSCORES'): Promise<string[]>;
+  zadd(key: string, score: number, member: string): Promise<number>;
+  pexpire(key: string, milliseconds: number): Promise<number>;
+  del(key: string): Promise<number>;
+}
+
 export interface RateLimitOptions {
   windowMs: number; // Time window in milliseconds
   maxRequests: number; // Maximum requests per window
@@ -19,6 +30,11 @@ export class RateLimiterService {
     } else {
       this.logger.warn('Redis not available - rate limiting disabled');
     }
+  }
+
+  // Type guard to ensure redis is available and properly typed
+  private get redisClient(): RedisClient | undefined {
+    return this.redis as unknown as RedisClient;
   }
 
   /**
@@ -41,20 +57,25 @@ export class RateLimiterService {
     }
 
     try {
+      const client = this.redisClient;
+      if (!client) {
+        return { allowed: true, remaining: maxRequests, resetTime: Date.now() + windowMs };
+      }
+
       const now = Date.now();
       const windowStart = now - windowMs;
       const redisKey = `rate_limit:${key}`;
 
       // Remove old entries outside the window
-      await this.redis.zremrangebyscore(redisKey, 0, windowStart);
+      await client.zremrangebyscore(redisKey, 0, windowStart);
 
       // Count current requests in the window
-      const currentCount = await this.redis.zcard(redisKey);
+      const currentCount = await client.zcard(redisKey);
 
       if (currentCount >= maxRequests) {
         // Rate limit exceeded
         // Get the oldest request time to calculate reset time
-        const oldestRequest = await this.redis.zrange(redisKey, 0, 0, 'WITHSCORES');
+        const oldestRequest = await client.zrange(redisKey, 0, 0, 'WITHSCORES');
         const resetTime = oldestRequest.length > 0 
           ? parseInt(oldestRequest[1]) + windowMs 
           : now + windowMs;
@@ -69,10 +90,10 @@ export class RateLimiterService {
       // Add current request to the sorted set
       // Use timestamp as score and a unique identifier as member
       const member = `${now}-${Math.random()}`;
-      await this.redis.zadd(redisKey, now, member);
+      await client.zadd(redisKey, now, member);
 
       // Set expiration for the key (cleanup after window expires)
-      await this.redis.pexpire(redisKey, windowMs);
+      await client.pexpire(redisKey, windowMs);
 
       const remaining = maxRequests - currentCount - 1;
       const resetTime = now + windowMs;
@@ -82,7 +103,7 @@ export class RateLimiterService {
         remaining: Math.max(0, remaining),
         resetTime,
       };
-    } catch (error) {
+    } catch (error: any) {
       this.logger.error(`Rate limit check failed for key ${key}: ${error.message}`);
       // On error, allow the request (fail open)
       return { allowed: true, remaining: maxRequests, resetTime: Date.now() + windowMs };
@@ -102,25 +123,30 @@ export class RateLimiterService {
     }
 
     try {
+      const client = this.redisClient;
+      if (!client) {
+        return { remaining: maxRequests, resetTime: Date.now() + windowMs };
+      }
+
       const now = Date.now();
       const windowStart = now - windowMs;
       const redisKey = `rate_limit:${key}`;
 
       // Remove old entries
-      await this.redis.zremrangebyscore(redisKey, 0, windowStart);
+      await client.zremrangebyscore(redisKey, 0, windowStart);
 
       // Count current requests
-      const currentCount = await this.redis.zcard(redisKey);
+      const currentCount = await client.zcard(redisKey);
       const remaining = Math.max(0, maxRequests - currentCount);
 
       // Get reset time
-      const oldestRequest = await this.redis.zrange(redisKey, 0, 0, 'WITHSCORES');
+      const oldestRequest = await client.zrange(redisKey, 0, 0, 'WITHSCORES');
       const resetTime = oldestRequest.length > 0
         ? parseInt(oldestRequest[1]) + windowMs
         : now + windowMs;
 
       return { remaining, resetTime };
-    } catch (error) {
+    } catch (error: any) {
       this.logger.error(`Rate limit status check failed: ${error.message}`);
       return { remaining: maxRequests, resetTime: Date.now() + windowMs };
     }
@@ -135,10 +161,12 @@ export class RateLimiterService {
     }
 
     try {
+      const client = this.redisClient;
+      if (!client) return false;
       const redisKey = `rate_limit:${key}`;
-      await this.redis.del(redisKey);
+      await client.del(redisKey);
       return true;
-    } catch (error) {
+    } catch (error: any) {
       this.logger.error(`Failed to reset rate limit for ${key}: ${error.message}`);
       return false;
     }
