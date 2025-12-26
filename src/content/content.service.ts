@@ -42,31 +42,68 @@ export class ContentService {
     contentTypes: ContentTypeData[],
     permissionResponse: { data: PermissionData[] }
   ): ContentTypeData[] {
-    // Build a map of subject -> Set of allowed fields
-    // Combines fields from all permissions (create, read, update) for the same subject
-    const permissionMap = new Map<string, Set<string>>();
+    // Build a map of subject -> { allowedFields, fieldActions }
+    const subjectMap = new Map<string, {
+      allowedFields: Set<string>,
+      fieldActions: Map<string, Set<string>>
+    }>();
 
     permissionResponse.data.forEach((permission) => {
-      if (permission.subject && permission.properties?.fields?.length) {
-        const existingFields = permissionMap.get(permission.subject) || new Set<string>();
-        permission.properties.fields.forEach((field) => existingFields.add(field));
-        permissionMap.set(permission.subject, existingFields);
+      if (permission.subject) {
+        if (!subjectMap.has(permission.subject)) {
+          subjectMap.set(permission.subject, {
+            allowedFields: new Set(),
+            fieldActions: new Map()
+          });
+        }
+
+        const subjectData = subjectMap.get(permission.subject)!;
+
+        // Determine action type
+        let actionType = '';
+        if (permission.action.includes('.read')) actionType = 'isRead';
+        else if (permission.action.includes('.create')) actionType = 'isCreate';
+        else if (permission.action.includes('.update')) actionType = 'isUpdate';
+        else if (permission.action.includes('.delete')) actionType = 'isDelete';
+        else if (permission.action.includes('.publish')) actionType = 'isPublish';
+
+        if (permission.properties?.fields?.length) {
+          permission.properties.fields.forEach((field) => {
+            subjectData.allowedFields.add(field);
+
+            if (actionType) {
+              if (!subjectData.fieldActions.has(field)) {
+                subjectData.fieldActions.set(field, new Set());
+              }
+              subjectData.fieldActions.get(field)!.add(actionType);
+            }
+          });
+        }
       }
     });
 
-    this.logger.log(`Permission map built with ${permissionMap.size} subjects`);
+    this.logger.log(`Permission map built with ${subjectMap.size} subjects`);
 
     // Filter and transform content types
     return contentTypes
-      .filter((ct) => permissionMap.has(ct.id))
+      .filter((ct) => subjectMap.has(ct.id))
       .map((ct) => {
-        const allowedFields = permissionMap.get(ct.id)!;
+        const subjectData = subjectMap.get(ct.id)!;
         const filteredAttributes: Record<string, any> = {};
 
-        // Only include attributes that are in the allowed fields
+        // Only include attributes that are in the allowed fields and add flags
         Object.entries(ct.attributes).forEach(([fieldName, fieldConfig]) => {
-          if (allowedFields.has(fieldName)) {
-            filteredAttributes[fieldName] = fieldConfig;
+          if (subjectData.allowedFields.has(fieldName)) {
+            const actions = subjectData.fieldActions.get(fieldName) || new Set();
+
+            filteredAttributes[fieldName] = {
+              ...fieldConfig,
+              isRead: actions.has('isRead'),
+              isCreate: actions.has('isCreate'),
+              isUpdate: actions.has('isUpdate'),
+              isDelete: actions.has('isDelete'),
+              isPublish: actions.has('isPublish'),
+            };
           }
         });
 
@@ -77,6 +114,67 @@ export class ContentService {
           attributes: filteredAttributes,
         };
       });
+  }
+
+  /**
+   * Check if a user role has specific permission for a content type action
+   * @param userRole The user's role (e.g., 'viewer', 'author')
+   * @param contentType The content type plural name (e.g., 'categories')
+   * @param action The action to check (create, update, delete, publish)
+   */
+  async checkContentTypePermission(userRole: string, contentType: string, action: string): Promise<boolean> {
+    try {
+      // 1. Get User's Strapi Role ID
+      const strapiRoles = await this.proxyUserService.forwardRequestToStrapi(
+        'GET',
+        '/admin/roles',
+        undefined,
+        userRole
+      );
+
+      const userRoleName = userRole.charAt(0).toUpperCase() + userRole.slice(1);
+      const userStrapiRoleId = strapiRoles.data.find((role: any) => role.name === userRoleName)?.id;
+
+      if (!userStrapiRoleId) {
+        this.logger.warn(`Could not find Strapi role ID for role '${userRole}'`);
+        return false;
+      }
+
+      // 2. Fetch Permissions for this Role
+      const permissionsResponse = await this.proxyUserService.forwardRequestToStrapi(
+        'GET',
+        `/admin/roles/${userStrapiRoleId}/permissions`,
+        undefined,
+        userRole
+      );
+
+      // 3. Find the Content Type Subject (api::singularName.singularName)
+      // We need to resolve the plural name (e.g. 'categories') to the UID (e.g. 'api::category.category')
+      const contentTypes = await this.getContentTypes(userRole);
+      const targetType = contentTypes.find(ct => ct.pluralName === contentType || ct.name === contentType);
+
+      if (!targetType) {
+        this.logger.warn(`Content type '${contentType}' not found when checking permissions`);
+        return false;
+      }
+
+      const subject = targetType.id;
+
+      // 4. Check if permission exists for this subject and action
+      // Strapi actions are like: 'plugin::content-manager.explorer.create', '...read', etc.
+      // We check if ANY permission matches the subject and the action suffix
+      const hasPermission = permissionsResponse.data.some((p: PermissionData) => {
+        return p.subject === subject && p.action.includes(`.${action}`);
+      });
+
+      this.logger.log(`Permission Check: Role=${userRole}, Subject=${subject}, Action=${action} -> ${hasPermission}`);
+
+      return hasPermission;
+
+    } catch (error) {
+      this.logger.error(`Error checking permissions for ${contentType}: ${error.message}`);
+      return false; // Fail safe
+    }
   }
 
   /**
@@ -199,12 +297,8 @@ export class ContentService {
         userRole,
       );
 
-      console.log("strapiRoles....", strapiRoles);
-
       const userRoleName = userRole.charAt(0).toUpperCase() + userRole.slice(1);
       const userStrapiRoleId = strapiRoles.data.find((role: any) => role.name === userRoleName)?.id || 5;
-
-      console.log("userStrapiRoleId....", userStrapiRoleId);
 
       const adminPermissionResponse = await this.proxyUserService.forwardRequestToStrapi(
         'GET',
@@ -212,16 +306,11 @@ export class ContentService {
         undefined,
         userRole,
       );
-
-      console.log("adminPermissionResponse..........................", adminPermissionResponse);
       // Transform Strapi response to our format
       // Strapi 5.x content-type-builder returns data in different format
       // Response might be: { data: [...] } or direct array
       let contentTypesArray = [];
-      console.log('getContentTypes response..........................');
       if (Array.isArray(response?.data)) {
-        console.log('response is array..........................');
-
         contentTypesArray = response.data;
       } else if (response?.data?.data && Array.isArray(response.data.data)) {
         contentTypesArray = response.data.data;
@@ -245,13 +334,9 @@ export class ContentService {
         // This excludes plugin types like plugin::upload.file which have visible: false
         return (kind === 'collectionType' || kind === 'singleType') && visible !== false;
       });
-      console.log('filteredContentTypes..........................');
-
       try {
         const mappedContentTypes = filteredContentTypes.map((strapiType: any, index: number) => {
           try {
-            console.log(`Mapping content type ${index}:`);
-
             // Handle different response formats from content-type-builder
             const schema = strapiType?.schema || strapiType;
             const uid = strapiType?.uid || schema?.uid || strapiType?.apiID;
@@ -322,7 +407,6 @@ export class ContentService {
         );
 
         console.log('Filtered content types by permissions:', filteredByPermissions.length);
-        console.log('Filtered result:', JSON.stringify(filteredByPermissions, null, 2));
 
         return filteredByPermissions;
       } catch (error: any) {
@@ -364,25 +448,54 @@ export class ContentService {
     permissionResponse: { data: PermissionData[] }
   ): ContentTypeData | null {
     // Collect all allowed fields for this content type from permissions
-    const allowedFields = new Set<string>();
+    const fieldActions = new Map<string, Set<string>>();
+    const allAllowedFields = new Set<string>();
 
     permissionResponse.data.forEach((permission) => {
-      if (permission.subject === contentType.id && permission.properties?.fields?.length) {
-        permission.properties.fields.forEach((field) => allowedFields.add(field));
+      // Check if permission is for this content type
+      if (permission.subject === contentType.id) {
+        // Determine action type
+        let actionType = '';
+        if (permission.action.includes('.read')) actionType = 'isRead';
+        else if (permission.action.includes('.create')) actionType = 'isCreate';
+        else if (permission.action.includes('.update')) actionType = 'isUpdate';
+        else if (permission.action.includes('.delete')) actionType = 'isDelete';
+        else if (permission.action.includes('.publish')) actionType = 'isPublish';
+
+        // If it's a relevant action and has fields definition
+        if (actionType && permission.properties?.fields?.length) {
+          permission.properties.fields.forEach((field) => {
+            allAllowedFields.add(field);
+
+            if (!fieldActions.has(field)) {
+              fieldActions.set(field, new Set());
+            }
+            fieldActions.get(field)?.add(actionType);
+          });
+        }
       }
     });
 
     // If no permissions found for this content type, return null
-    if (allowedFields.size === 0) {
+    if (allAllowedFields.size === 0) {
       this.logger.warn(`No permissions found for content type ${contentType.id}`);
       return null;
     }
 
-    // Filter attributes to only include allowed fields
+    // Filter attributes to only include allowed fields and add permission flags
     const filteredAttributes: Record<string, any> = {};
     Object.entries(contentType.attributes).forEach(([fieldName, fieldConfig]) => {
-      if (allowedFields.has(fieldName)) {
-        filteredAttributes[fieldName] = fieldConfig;
+      if (allAllowedFields.has(fieldName)) {
+        const actions = fieldActions.get(fieldName) || new Set();
+
+        filteredAttributes[fieldName] = {
+          ...fieldConfig,
+          isRead: actions.has('isRead'),
+          isCreate: actions.has('isCreate'),
+          isUpdate: actions.has('isUpdate'),
+          isDelete: actions.has('isDelete'),
+          isPublish: actions.has('isPublish'),
+        };
       }
     });
 
@@ -476,7 +589,7 @@ export class ContentService {
         mappedContentType,
         adminPermissionResponse
       );
-
+      console.log("ANNNNAAAA", filteredResult)
       if (!filteredResult) {
         throw new ForbiddenException(`You don't have permission to access content type '${slug}'`);
       }
@@ -694,7 +807,7 @@ export class ContentService {
 
     // Add 'status': 'draft' to include both published and draft content in Strapi 5.x
     const queryParams = new URLSearchParams({
-      'status': 'draft', // Include both published and draft content
+      // 'status': 'draft', // Include both published and draft content
       ...params, // Merge with any additional params from frontend
     });
 
@@ -728,9 +841,9 @@ export class ContentService {
     try {
       // For viewers: Only try published content (no status parameter)
       // For other roles: Try with status=draft to include both published and draft
-      let url = `/api/${pluralName}/${id}`;
+      let url = `/api/${pluralName}/${id}?populate=*`;
       if (!isViewer) {
-        url += '?status=draft'; // Include draft content for non-viewers
+        url += '&status=draft'; // Include draft content for non-viewers
       }
 
       const response = await this.proxyUserService.forwardRequestToStrapi(
@@ -829,12 +942,18 @@ export class ContentService {
     // Get the correct plural name for the content type (e.g., "studies" not "studys")
     const pluralName = await this.getPluralName(contentType, userRole);
 
+
     try {
       // Directly call Strapi - throw error if fails
       const response = await this.proxyUserService.forwardRequestToStrapi(
         'POST',
         `/api/${pluralName}`,
-        { data },
+        {
+          data: {
+            ...data,
+            publishedAt: null
+          }
+        },
         userRole,
       );
 
@@ -882,4 +1001,30 @@ export class ContentService {
     }
   }
 
+  async uploadFile(file: Express.Multer.File, fileInfo?: { name?: string; folder?: number | null; caption?: string; alternativeText?: string }) {
+    console.log("Uploading file:", file.originalname, 'size:', file.size);
+    try {
+      const response = await this.proxyUserService.uploadFileinStrapi(
+        'POST',
+        '/upload',
+        file,
+        fileInfo,
+      );
+      return response;
+    } catch (error: any) {
+      this.handleStrapiError(error, `Failed to upload file`);
+    }
+  }
+
+  async getRelationData(userRole: string, id: string, relationContentType: string) {
+    try {
+      const url = `/content-manager/relations/${id}/${relationContentType}`;
+      const response = await this.proxyUserService.getRelationData(url,
+        userRole,
+      );
+      return response;
+    } catch (error: any) {
+      this.handleStrapiError(error, `Failed to get relation data`);
+    }
+  }
 }

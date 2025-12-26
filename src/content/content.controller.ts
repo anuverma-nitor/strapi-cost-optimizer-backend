@@ -11,10 +11,14 @@ import {
   Request,
   NotFoundException,
   ForbiddenException,
+  UseInterceptors,
+  UploadedFile,
 } from '@nestjs/common';
-import { ApiTags, ApiOperation, ApiResponse, ApiBearerAuth, ApiParam, ApiBody } from '@nestjs/swagger';
+import { FileInterceptor } from '@nestjs/platform-express';
+import { ApiTags, ApiOperation, ApiResponse, ApiBearerAuth, ApiParam, ApiBody, ApiConsumes } from '@nestjs/swagger';
 import { ContentService } from './content.service';
 import { AuditService } from './audit.service';
+import { StrapiPermissionGuard } from '../auth/guards/strapi-permission.guard';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { RolesGuard, Roles } from '../auth/guards/roles.guard';
 import { CreateContentTypeDto } from './dto/create-content-type.dto';
@@ -25,7 +29,7 @@ import { AzureEasyAuthGuard } from '../auth/guards/azure-easy-auth.guard';
 @ApiBearerAuth('JWT-auth')
 @Controller('api')
 @UseGuards(JwtAuthGuard)
-@UseGuards(AzureEasyAuthGuard)
+// @UseGuards(AzureEasyAuthGuard)
 export class ContentController {
   constructor(
     private readonly contentService: ContentService,
@@ -39,10 +43,7 @@ export class ContentController {
   async getContentTypes(@Request() req) {
     console.log(`[ContentController] GET ${req.url || '/api/content-types'}`);
     const userRole = req.user?.role || 'viewer';
-    console.log('userRole.........................++++.', userRole);
     const contentTypes = await this.contentService.getContentTypes(userRole);
-    console.log('contentTypes.........................++++.', contentTypes);
-
     return { data: contentTypes };
   }
 
@@ -59,6 +60,7 @@ export class ContentController {
   }
 
   @Post('content-types')
+  @UseGuards(StrapiPermissionGuard)
   @Roles('admin', 'editor', 'author')
   @ApiOperation({ summary: 'Create a new content type' })
   @ApiBody({ type: CreateContentTypeDto })
@@ -72,6 +74,63 @@ export class ContentController {
     const userRole = req.user?.role || 'viewer';
     const contentType = await this.contentService.createContentType(createDto, userRole);
     return { data: contentType };
+  }
+
+  @Get('getRelation')
+  @ApiOperation({ summary: 'Get relation data' })
+  @ApiResponse({ status: 200, description: 'Relation data' })
+  @ApiResponse({ status: 401, description: 'Unauthorized' })
+  async getRelation(@Request() req) {
+    console.log(`[ContentController] GET ${req.url || '/api/getRelation'}`);
+    const userRole = req.user?.role || 'viewer';
+    const id = req?.query?.id;
+    const relationContentType = req?.query?.relationContentType;
+    console.log("relationContentType.............", relationContentType);
+    const relation = await this.contentService.getRelationData(userRole, id, relationContentType);
+    return { data: relation };
+  }
+
+
+
+  @Post('upload')
+  @UseInterceptors(FileInterceptor('file'))
+  @ApiOperation({ summary: 'Upload file to Strapi media library' })
+  @ApiConsumes('multipart/form-data')
+  @ApiBody({
+    schema: {
+      type: 'object',
+      properties: {
+        file: {
+          type: 'string',
+          format: 'binary',
+          description: 'The file to upload',
+        },
+        fileInfo: {
+          type: 'string',
+          description: 'Optional JSON string with file metadata: { name, folder, caption, alternativeText }',
+        },
+      },
+    },
+  })
+  @ApiResponse({ status: 200, description: 'File uploaded successfully' })
+  @ApiResponse({ status: 400, description: 'Bad request - validation failed' })
+  @ApiResponse({ status: 401, description: 'Unauthorized' })
+  async uploadFile(@UploadedFile() file: Express.Multer.File, @Body('fileInfo') fileInfoStr: string, @Request() req) {
+    console.log(`[ContentController] POST ${req.url || '/api/upload'}`);
+    console.log('Uploaded file:', file?.originalname, 'size:', file?.size);
+
+    // Parse fileInfo if provided
+    let fileInfo: { name?: string; folder?: number | null; caption?: string; alternativeText?: string } | undefined;
+    if (fileInfoStr) {
+      try {
+        fileInfo = JSON.parse(fileInfoStr);
+        console.log('File info:', fileInfo);
+      } catch (e) {
+        console.warn('Failed to parse fileInfo:', e);
+      }
+    }
+
+    return this.contentService.uploadFile(file, fileInfo);
   }
 
   // Specific routes must come before catch-all routes
@@ -90,7 +149,7 @@ export class ContentController {
     console.log(`[ContentController] GET ${req.url || `/api/${contentType}`}`);
 
     // Exclude reserved paths from being treated as content types
-    const reservedPaths = ['dashboard', 'auth', 'api-docs', 'health', 'swagger'];
+    const reservedPaths = ['dashboard', 'auth', 'api-docs', 'health', 'swagger', 'upload', 'content-types'];
     if (reservedPaths.includes(contentType)) {
       throw new NotFoundException(`Path '/api/${contentType}' not found`);
     }
@@ -113,7 +172,7 @@ export class ContentController {
     console.log(`[ContentController] GET ${req.url || `/api/${contentType}/${id}`}`);
 
     // Exclude reserved paths
-    const reservedPaths = ['dashboard', 'auth', 'api-docs', 'health', 'swagger'];
+    const reservedPaths = ['dashboard', 'auth', 'api-docs', 'health', 'swagger', 'upload', 'content-types'];
     if (reservedPaths.includes(contentType)) {
       throw new NotFoundException(`Path '/api/${contentType}/${id}' not found`);
     }
@@ -123,6 +182,7 @@ export class ContentController {
   }
 
   @Post(':contentType')
+  @UseGuards(StrapiPermissionGuard)
   @Roles('admin', 'editor', 'author')
   @ApiOperation({ summary: 'Create new content item' })
   @ApiParam({ name: 'contentType', description: 'Content type name' })
@@ -137,7 +197,7 @@ export class ContentController {
     console.log(`[ContentController] POST ${req.url || `/api/${contentType}`}`);
 
     // Exclude reserved paths
-    const reservedPaths = ['dashboard', 'auth', 'api-docs', 'health', 'swagger'];
+    const reservedPaths = ['dashboard', 'auth', 'api-docs', 'health', 'swagger', 'upload', 'content-types'];
     if (reservedPaths.includes(contentType)) {
       throw new NotFoundException(`Path '/api/${contentType}' not found`);
     }
@@ -170,6 +230,7 @@ export class ContentController {
   }
 
   @Put(':contentType/:id')
+  @UseGuards(StrapiPermissionGuard)
   @Roles('admin', 'editor', 'author')
   @ApiOperation({ summary: 'Update content item' })
   @ApiParam({ name: 'contentType', description: 'Content type name' })
@@ -186,7 +247,7 @@ export class ContentController {
     console.log(`[ContentController] PUT ${req.url || `/api/${contentType}/${id}`}`);
 
     // Exclude reserved paths
-    const reservedPaths = ['dashboard', 'auth', 'api-docs', 'health', 'swagger'];
+    const reservedPaths = ['dashboard', 'auth', 'api-docs', 'health', 'swagger', 'upload', 'content-types'];
     if (reservedPaths.includes(contentType)) {
       throw new NotFoundException(`Path '/api/${contentType}/${id}' not found`);
     }
@@ -242,6 +303,7 @@ export class ContentController {
   }
 
   @Delete(':contentType/:id')
+  @UseGuards(StrapiPermissionGuard)
   @Roles('admin', 'author')
   @ApiOperation({ summary: 'Delete content item (admin or author for own content)' })
   @ApiParam({ name: 'contentType', description: 'Content type name' })
@@ -257,7 +319,7 @@ export class ContentController {
     console.log(`[ContentController] DELETE ${req.url || `/api/${contentType}/${id}`}`);
 
     // Exclude reserved paths
-    const reservedPaths = ['dashboard', 'auth', 'api-docs', 'health', 'swagger'];
+    const reservedPaths = ['dashboard', 'auth', 'api-docs', 'health', 'swagger', 'upload', 'content-types'];
     if (reservedPaths.includes(contentType)) {
       throw new NotFoundException(`Path '/api/${contentType}/${id}' not found`);
     }
@@ -333,7 +395,7 @@ export class ContentController {
     console.log(`[ContentController] GET ${req.url || `/api/${contentType}/${id}/ownership`}`);
 
     // Exclude reserved paths
-    const reservedPaths = ['dashboard', 'auth', 'api-docs', 'health', 'swagger'];
+    const reservedPaths = ['dashboard', 'auth', 'api-docs', 'health', 'swagger', 'upload', 'content-types'];
     if (reservedPaths.includes(contentType)) {
       throw new NotFoundException(`Path '/api/${contentType}/${id}/ownership' not found`);
     }

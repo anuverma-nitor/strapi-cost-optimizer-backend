@@ -22,7 +22,7 @@ import { TokenRefreshGuard } from './guards/token-refresh.guard';
     JwtModule.registerAsync({
       imports: [ConfigModule],
       useFactory: async (configService: ConfigService) => ({
-        secret: configService.get<string>('JWT_SECRET') || 'your-secret-key-change-this-in-production',
+        secret: configService.get<string>('JWT_SECRET') || 'vC-A&*%gO3my{6H`J%IN%v_}Xo,HE5',
         signOptions: {
           expiresIn: configService.get<string>('JWT_EXPIRES_IN') || '7d',
         },

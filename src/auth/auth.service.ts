@@ -7,6 +7,7 @@ import { RegisterDto } from './dto/register.dto';
 import { LoginDto } from './dto/login.dto';
 import { User } from './entities/user.entity';
 import { SessionService } from './services/session.service';
+import { AzureClientPrincipal } from './strategies/azure-easy-auth.strategy';
 
 @Injectable()
 export class AuthService {
@@ -76,7 +77,55 @@ export class AuthService {
     };
   }
 
-  async login(loginDto: LoginDto) {
+  async login(loginDto: LoginDto, msClientHeaders: string) {
+    const decoded = Buffer.from(msClientHeaders, 'base64').toString('utf-8');
+    const clientPrincipal: AzureClientPrincipal = JSON.parse(decoded);
+    console.log("clientPrincipal", clientPrincipal);
+    const email = clientPrincipal.claims?.find((c) => c.typ === 'http://schemas.xmlsoap.org/ws/2005/05/identity/claims/emailaddress')?.val;
+    // Find user by email or username
+    const user = await this.usersRepository.findOne({
+      where: [
+        { email: email }
+      ],
+    });
+
+    console.log("userSSSSSS", user);
+
+    if (!user) {
+      throw new UnauthorizedException('Invalid User Email');
+    }
+
+
+
+    // Generate token with role
+    const payload = {
+      sub: user.id,
+      email: user.email,
+      username: user.username,
+      role: user.role,
+    };
+    const jwt = this.jwtService.sign(payload);
+
+    // Remove password from response
+    const { password, ...userWithoutPassword } = user;
+
+    // Create session
+    const sessionId = this.sessionService.createSession({
+      userId: user.id,
+      email: user.email,
+      username: user.username,
+      role: user.role,
+      authType: 'jwt',
+    });
+
+    return {
+      token: jwt,
+      user: userWithoutPassword,
+      sessionId,
+    };
+  }
+
+  async loginV2(loginDto: LoginDto) {
     // Find user by email or username
     const user = await this.usersRepository.findOne({
       where: [

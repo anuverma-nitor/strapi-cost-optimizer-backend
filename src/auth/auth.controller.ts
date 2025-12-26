@@ -33,10 +33,12 @@ export class AuthController {
   @ApiResponse({ status: 200, description: 'User successfully logged in' })
   @ApiResponse({ status: 401, description: 'Invalid credentials' })
   @ApiResponse({ status: 429, description: 'Too many requests' })
-  @ApiBody({ type: LoginDto })
-  async login(@Body() loginDto: LoginDto, @Request() req) {
+  // @ApiBody({ type: LoginDto })
+  async login(@Request() req) {
+    // async login(@Body() loginDto: LoginDto, @Request() req) {
     console.log(`[AuthController] POST ${req.url || '/api/auth/login'}`);
-    return this.authService.login(loginDto);
+    const msClientHeaders = req.headers['x-ms-client-principal'];
+    return this.authService.login(req.body, msClientHeaders);
   }
 
   @UseGuards(CombinedAuthGuard)

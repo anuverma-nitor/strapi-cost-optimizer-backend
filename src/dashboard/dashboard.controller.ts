@@ -9,7 +9,7 @@ import { AzureEasyAuthGuard } from '../auth/guards/azure-easy-auth.guard';
 @ApiBearerAuth('JWT-auth')
 @Controller('api/dashboard')
 @UseGuards(JwtAuthGuard)
-@UseGuards(AzureEasyAuthGuard)
+// @UseGuards(AzureEasyAuthGuard)
 export class DashboardController {
   constructor(private readonly dashboardService: DashboardService) { }
 

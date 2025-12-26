@@ -2,6 +2,7 @@ import { Injectable, Logger, OnApplicationBootstrap, Inject, Optional } from '@n
 import { ConfigService } from '@nestjs/config';
 import Redis from 'ioredis';
 import axios, { AxiosInstance } from 'axios';
+import * as FormData from 'form-data';
 import { KeyVaultService } from '../keyvault/keyvault.service';
 import { CacheService } from '../redis/cache.service';
 import { jwtDecode } from 'jwt-decode';
@@ -81,10 +82,15 @@ export class ProxyUserService implements OnApplicationBootstrap {
       // Use /admin/login for admin users (Strapi Admin Panel)
       // This gives us admin JWT tokens for all Strapi API calls
 
+
       const response = await this.strapiClient.post('/admin/login', {
-        email: proxyUser.email,
-        password: proxyUser.password,
+        email: "anu.verma@nitorinfotech.com",
+        password: "Anu@@123##",
       });
+      // const response = await this.strapiClient.post('/admin/login', {
+      //   email: proxyUser.email,
+      //   password: proxyUser.password,
+      // });
 
 
       // Handle different response formats from Strapi admin login
@@ -101,6 +107,59 @@ export class ProxyUserService implements OnApplicationBootstrap {
         || error.response?.data?.message
         || error.message;
       throw new Error(`Failed to authenticate proxy user ${proxyUser.email}: ${errorMessage}`);
+    }
+  }
+
+  /**
+   * Refresh JWT token using Strapi's /admin/access-token endpoint
+   * This endpoint requires a valid (non-expired) token to get a new one
+   */
+  private async refreshProxyJWT(currentToken: string, role: string): Promise<string | null> {
+    try {
+      this.logger.log(`Refreshing JWT for role ${role}...`);
+
+      const response = await this.strapiClient.post(
+        '/admin/access-token',
+        {},
+        {
+          headers: {
+            Authorization: `Bearer ${currentToken}`,
+          },
+        }
+      );
+
+      const newToken = response.data?.data?.token || response.data?.token;
+
+      if (newToken) {
+        this.logger.log(`✓ Successfully refreshed JWT for role ${role}`);
+        return newToken;
+      }
+
+      this.logger.warn(`Failed to refresh JWT for role ${role}: No token in response`);
+      return null;
+    } catch (error) {
+      const errorMessage = error.response?.data?.error?.message
+        || error.response?.data?.message
+        || error.message;
+      this.logger.warn(`Failed to refresh JWT for role ${role}: ${errorMessage}`);
+      return null;
+    }
+  }
+
+  /**
+   * Check if token is about to expire within the given threshold
+   */
+  private isTokenAboutToExpire(jwt: string, thresholdSeconds: number = 60): boolean {
+    try {
+      const decoded: any = jwtDecode(jwt);
+      if (!decoded.exp) return true;
+
+      const now = Math.floor(Date.now() / 1000);
+      const timeUntilExpiry = decoded.exp - now;
+
+      return timeUntilExpiry <= thresholdSeconds;
+    } catch (err) {
+      return true; // If can't decode, consider it expired
     }
   }
 
@@ -127,14 +186,13 @@ export class ProxyUserService implements OnApplicationBootstrap {
     const ttlSeconds = decoded.exp - now;
 
     // -----------------------------------------------------------
-    // 2. If token is already expired → do not cache
+    // 2. If token is already expired → don't cache, will re-authenticate
     // -----------------------------------------------------------
     if (ttlSeconds <= 0) {
       this.logger.warn(
-        `JWT for role ${role} is expired. exp=${decoded.exp}, now=${now}. generating new token`
+        `JWT for role ${role} is expired. exp=${decoded.exp}, now=${now}. Will re-authenticate on next request.`
       );
-      const newJwt = await this.strapiClient.post('/admin/access-token', {});
-      jwt = newJwt?.data?.token;
+      return;
     }
 
     // -----------------------------------------------------------
@@ -199,6 +257,7 @@ export class ProxyUserService implements OnApplicationBootstrap {
   async getProxyJWT(role: string): Promise<string> {
     const key = this.cacheService?.generateJwtCacheKey(role) || `proxy_jwt:${role}`;
     let jwt: string | null = null;
+    const REFRESH_THRESHOLD_SECONDS = 60; // Refresh if token expires within 1 minute
 
     // Try Redis first
     if (this.cacheService?.isEnabled()) {
@@ -236,7 +295,36 @@ export class ProxyUserService implements OnApplicationBootstrap {
       }
     }
 
-    // If JWT not found in cache, authenticate the proxy user and cache it
+    // -----------------------------------------------------------
+    // Proactive Token Refresh: If token is about to expire within 1 minute
+    // -----------------------------------------------------------
+    if (jwt && this.isTokenAboutToExpire(jwt, REFRESH_THRESHOLD_SECONDS)) {
+      this.logger.log(`JWT for role ${role} is about to expire within ${REFRESH_THRESHOLD_SECONDS}s, refreshing...`);
+
+      const refreshedToken = await this.refreshProxyJWT(jwt, role);
+
+      if (refreshedToken) {
+        jwt = refreshedToken;
+        await this.cacheProxyJWT(role, jwt);
+        this.logger.log(`✓ Proactively refreshed and cached JWT for role ${role}`);
+      } else {
+        // Refresh failed, token might still be valid for a bit
+        // If it's truly expired, the next block will re-authenticate
+        this.logger.warn(`Failed to refresh JWT for role ${role}, will try re-authentication if needed`);
+
+        // If token is actually expired (not just about to expire), clear it
+        if (this.isTokenAboutToExpire(jwt, 0)) {
+          jwt = null;
+          // Clear from caches
+          if (this.cacheService?.isEnabled()) {
+            await this.cacheService.delete(key);
+          }
+          this.jwtCache.delete(role);
+        }
+      }
+    }
+
+    // If JWT not found in cache or expired, authenticate the proxy user and cache it
     if (!jwt) {
       this.logger.log(`JWT not found in cache for role ${role}, authenticating proxy user...`);
       const proxyUser = this.proxyUsers.find((u) => u.role.includes(role));
@@ -290,26 +378,26 @@ export class ProxyUserService implements OnApplicationBootstrap {
     // Check cache for GET requests (to avoid rate limiting)
     const isGetRequest = method.toUpperCase() === 'GET';
     const isWriteOperation = !isGetRequest; // POST, PUT, DELETE, PATCH
-    const shouldCache = isGetRequest && this.cacheService?.isEnabled();
+    // const shouldCache = isGetRequest && this.cacheService?.isEnabled();
 
     // PROACTIVE: Invalidate cache BEFORE write operations to ensure fresh data
-    if (isWriteOperation && this.cacheService?.isEnabled()) {
-      await this.invalidateCacheForUrl(url, method);
-    }
+    // if (isWriteOperation && this.cacheService?.isEnabled()) {
+    //   await this.invalidateCacheForUrl(url, method);
+    // }
 
-    if (shouldCache) {
-      const cacheKey = this.cacheService.generateStrapiCacheKey(method, url, proxyRole);
-      try {
-        const cachedResponse = await this.cacheService.get(cacheKey);
-        if (cachedResponse) {
-          this.logger.debug(`Cache HIT for ${method} ${url} (role: ${proxyRole})`);
-          return cachedResponse;
-        }
-        this.logger.debug(`Cache MISS for ${method} ${url} (role: ${proxyRole})`);
-      } catch (error) {
-        this.logger.warn(`Cache check failed for ${url}: ${error.message}`);
-      }
-    }
+    // if (shouldCache) {
+    //   const cacheKey = this.cacheService.generateStrapiCacheKey(method, url, proxyRole);
+    //   try {
+    //     const cachedResponse = await this.cacheService.get(cacheKey);
+    //     if (cachedResponse) {
+    //       this.logger.debug(`Cache HIT for ${method} ${url} (role: ${proxyRole})`);
+    //       return cachedResponse;
+    //     }
+    //     this.logger.debug(`Cache MISS for ${method} ${url} (role: ${proxyRole})`);
+    //   } catch (error) {
+    //     this.logger.warn(`Cache check failed for ${url}: ${error.message}`);
+    //   }
+    // }
 
     // For /api/* endpoints, use role-based API token if available
     // For /admin/* endpoints, use admin JWT token
@@ -317,8 +405,6 @@ export class ProxyUserService implements OnApplicationBootstrap {
     let authToken: string;
     const isContentTypeBuilder = url.includes('/content-type-builder/');
     const isAdminEndpoint = url.includes('/admin/');
-
-    console.log("isAdminEndpoint", isAdminEndpoint)
 
     if (isAdminEndpoint) {
       // Use admin JWT token for /admin/* endpoints
@@ -392,33 +478,87 @@ export class ProxyUserService implements OnApplicationBootstrap {
     const responseData = response.data;
 
     // Cache successful GET responses to avoid rate limiting
-    if (shouldCache && responseData) {
-      const cacheKey = this.cacheService.generateStrapiCacheKey(method, url, proxyRole);
-      // Different TTL based on endpoint type
-      let ttlSeconds = 60; // Default 1 minutes
+    // if (shouldCache && responseData) {
+    //   const cacheKey = this.cacheService.generateStrapiCacheKey(method, url, proxyRole);
+    //   // Different TTL based on endpoint type
+    //   let ttlSeconds = 60; // Default 1 minutes
 
-      if (isContentTypeBuilder) {
-        // Content types change infrequently, cache longer
-        ttlSeconds = 3600; // 1 hour
-      } else if (url.includes('/api/')) {
-        // Regular API content, cache for 5 minutes
-        ttlSeconds = 60; // 1 minutes
-      }
+    //   if (isContentTypeBuilder) {
+    //     // Content types change infrequently, cache longer
+    //     ttlSeconds = 3600; // 1 hour
+    //   } else if (url.includes('/api/')) {
+    //     // Regular API content, cache for 5 minutes
+    //     ttlSeconds = 60; // 1 minutes
+    //   }
 
-      try {
-        await this.cacheService.set(cacheKey, responseData, ttlSeconds);
-        this.logger.debug(`Cached response for ${method} ${url} (TTL: ${ttlSeconds}s)`);
-      } catch (error) {
-        this.logger.warn(`Failed to cache response for ${url}: ${error.message}`);
-      }
-    }
+    //   try {
+    //     await this.cacheService.set(cacheKey, responseData, ttlSeconds);
+    //     this.logger.debug(`Cached response for ${method} ${url} (TTL: ${ttlSeconds}s)`);
+    //   } catch (error) {
+    //     this.logger.warn(`Failed to cache response for ${url}: ${error.message}`);
+    //   }
+    // }
 
-    // REACTIVE: Invalidate cache AFTER write operations (double-check)
-    if (isWriteOperation && this.cacheService?.isEnabled()) {
-      await this.invalidateCacheForUrl(url, method);
-    }
+    // // REACTIVE: Invalidate cache AFTER write operations (double-check)
+    // if (isWriteOperation && this.cacheService?.isEnabled()) {
+    //   await this.invalidateCacheForUrl(url, method);
+    // }
 
     return responseData;
+  }
+
+  async uploadFileinStrapi(
+    method: string,
+    url: string,
+    file: Express.Multer.File,
+    fileInfo?: { name?: string; folder?: number | null; caption?: string; alternativeText?: string },
+    proxyRole: string = 'Viewer',
+  ) {
+    // Get admin JWT token for upload
+    const authToken = await this.getProxyJWT('Super Admin');
+
+    // Create FormData with the file
+    const formData = new FormData();
+
+    // Add the file buffer with proper filename and mimetype
+    // Strapi expects 'files' field for the actual file
+    formData.append('files', file.buffer, {
+      filename: file.originalname,
+      contentType: file.mimetype,
+    });
+
+    // Add fileInfo if provided (optional metadata)
+    if (fileInfo) {
+      formData.append('fileInfo', JSON.stringify(fileInfo));
+    }
+
+    // Build headers - FormData sets its own Content-Type with boundary
+    const headers: any = {
+      Authorization: `Bearer ${authToken}`,
+      ...formData.getHeaders(), // This adds the correct Content-Type with boundary
+    };
+
+    console.log('Upload headers:', headers);
+    console.log('Uploading file:', file.originalname, 'size:', file.size, 'type:', file.mimetype);
+
+    const response = await this.strapiClient.post(url, formData, { headers }).catch((error) => {
+      // Log detailed error for debugging
+      if (error.response) {
+        this.logger.error(`Strapi Upload Error (${error.response.status}):`, {
+          url: url,
+          status: error.response.status,
+          statusText: error.response.statusText,
+          data: error.response.data,
+          headers: error.response.headers,
+        });
+      } else {
+        this.logger.error(`Strapi Upload Error:`, error.message);
+      }
+      throw error;
+    });
+
+    // Return only the data, not the full axios response (which has circular references)
+    return response.data;
   }
 
   getStrapiUrl(): string {
@@ -579,5 +719,21 @@ export class ProxyUserService implements OnApplicationBootstrap {
       this.logger.warn(`Failed to invalidate cache for ${url}: ${error.message}`);
       return 0;
     }
+  }
+
+  async getRelationData(url: string, role: string) {
+    const apiToken = await this.getProxyJWT(role);
+
+    console.log("apiToken.............", apiToken);
+    console.log("url.............", url);
+    const headers: any = {
+      Authorization: `Bearer ${apiToken}`,
+    };
+    const response = await this.strapiClient.get(url, { headers }).catch((error) => {
+      this.logger.error(`Strapi API Error:`, error);
+      throw error;
+    });
+    console.log("getRelationData response.............", response.data);
+    return response?.data?.results || [];
   }
 }
